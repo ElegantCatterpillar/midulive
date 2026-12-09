@@ -248,6 +248,8 @@ fn run(
             let interval = if busy { frame_interval } else { IDLE_INTERVAL };
             sleep_unless(&cancelled, interval.saturating_sub(started.elapsed()));
         }
+        // A session that closes or fails right after opening must not reopen in a tight loop.
+        sleep_unless(&cancelled, RETRY_INTERVAL);
     }
 }
 
@@ -469,6 +471,23 @@ impl Drop for AvCapture {
     }
 }
 
+/// The camera to open: `wanted` while it is listed, else the camera with the
+/// name it had (its id is the port's symbolic link, so it changes when the
+/// camera moves to another port); without `wanted`, the first camera.
+fn pick_camera(
+    list: &[platform::camera::Device],
+    wanted: Option<&str>,
+    name: Option<&str>,
+) -> Option<platform::camera::Device> {
+    let Some(wanted) = wanted else {
+        return list.first().cloned();
+    };
+    list.iter()
+        .find(|d| d.id == wanted)
+        .or_else(|| name.and_then(|name| list.iter().find(|d| d.name == name)))
+        .cloned()
+}
+
 /// Shows `wanted` (or the first camera) until cancelled, reopening it when it
 /// goes away. Without a consumer it delivers one frame a second.
 fn run_camera(
@@ -479,18 +498,21 @@ fn run_camera(
     cancelled: Arc<AtomicBool>,
 ) {
     let mut warned = false;
+    let mut name = None::<String>;
     while !cancelled.load(Ordering::Relaxed) {
-        let id = wanted
-            .clone()
-            .or_else(|| platform::camera::cameras().into_iter().next().map(|d| d.id));
-        let opened = id
-            .ok_or_else(|| "no camera connected".to_string())
-            .and_then(|id| {
-                platform::camera::Camera::open(&id, canvas_height).map_err(|e| e.to_string())
+        let list = platform::camera::cameras();
+        let device = pick_camera(&list, wanted.as_deref(), name.as_deref());
+        let opened = device
+            .ok_or_else(|| "camera not connected".to_string())
+            .and_then(|device| {
+                platform::camera::Camera::open(&device.id, canvas_height)
+                    .map(|camera| (camera, device))
+                    .map_err(|e| e.to_string())
             });
         let mut camera = match opened {
-            Ok(camera) => {
+            Ok((camera, device)) => {
                 warned = false;
+                name = Some(device.name);
                 camera
             }
             Err(e) => {
@@ -516,6 +538,9 @@ fn run_camera(
                 Ok(_) => {}
                 Err(e) => {
                     log::warn!("Camera failed, reopening: {e}");
+                    // Without a pause a camera that opens but fails every
+                    // read would spin through open, read, close.
+                    sleep_unless(&cancelled, RETRY_INTERVAL);
                     break;
                 }
             }
@@ -563,6 +588,35 @@ fn run_mic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn device(id: &str, name: &str) -> platform::camera::Device {
+        platform::camera::Device {
+            id: id.into(),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn follows_a_camera_that_moved_to_another_port() {
+        let list = [device("port-b", "StreamCam"), device("other", "Webcam")];
+        let name = Some("StreamCam".to_string());
+        let picked = pick_camera(&list, Some("port-a"), name.as_deref());
+        assert_eq!(picked.map(|d| d.id), Some("port-b".to_string()));
+    }
+
+    #[test]
+    fn keeps_the_wanted_camera_and_falls_back_to_the_first() {
+        let list = [device("a", "One"), device("b", "Two")];
+        assert_eq!(
+            pick_camera(&list, Some("b"), None).map(|d| d.id),
+            Some("b".to_string())
+        );
+        assert_eq!(
+            pick_camera(&list, None, None).map(|d| d.id),
+            Some("a".to_string())
+        );
+        assert_eq!(pick_camera(&list, Some("gone"), Some("Missing")), None);
+    }
 
     #[test]
     fn lists_the_main_display() {

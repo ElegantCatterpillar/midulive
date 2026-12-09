@@ -270,8 +270,9 @@ pub struct Session {
     closed: Arc<AtomicBool>,
 }
 
+/// Keeps the HRESULT next to its message: many capture failures share a text.
 fn err(e: windows::core::Error) -> String {
-    e.message().to_string()
+    format!("{} (0x{:08X})", e.message(), e.code().0 as u32)
 }
 
 impl Session {

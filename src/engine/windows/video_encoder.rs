@@ -72,7 +72,6 @@ enum Job {
         duration_ms: u64,
         keyframe: bool,
     },
-    Bitrate(u32),
 }
 
 struct Counters {
@@ -86,6 +85,9 @@ pub struct VideoEncoder {
     counters: Arc<Counters>,
     keyframe_pending: AtomicBool,
     bitrate_kbps: AtomicU32,
+    /// Bitrate the worker applies before its next frame; 0 = none. Kept out
+    /// of the job queue so a change never waits behind queued frames.
+    pending_kbps: Arc<AtomicU32>,
     hardware: bool,
 }
 
@@ -118,6 +120,8 @@ impl VideoEncoder {
         let (jobs, rx) = sync_channel::<Job>(2);
         let (ready_tx, ready_rx) = sync_channel::<std::result::Result<bool, String>>(1);
         let worker_counters = counters.clone();
+        let pending_kbps = Arc::new(AtomicU32::new(0));
+        let worker_pending = pending_kbps.clone();
         let worker = std::thread::Builder::new()
             .name("midulive-mf-encode".into())
             .spawn(move || {
@@ -145,6 +149,10 @@ impl VideoEncoder {
                             duration_ms,
                             keyframe,
                         } => {
+                            let kbps = worker_pending.swap(0, Ordering::Relaxed);
+                            if kbps != 0 && !encoder.set_bitrate(kbps.saturating_mul(1000)) {
+                                log::debug!("The video encoder kept its bitrate");
+                            }
                             let (time, duration) =
                                 (pts_ms as i64 * 10_000, duration_ms.max(1) as i64 * 10_000);
                             match encoder.encode(&frame, time, duration, keyframe) {
@@ -159,11 +167,6 @@ impl VideoEncoder {
                                         log::warn!("Video encode failed ({failed} so far): {e}");
                                     }
                                 }
-                            }
-                        }
-                        Job::Bitrate(kbps) => {
-                            if !encoder.set_bitrate(kbps.saturating_mul(1000)) {
-                                log::debug!("The video encoder kept its bitrate");
                             }
                         }
                     }
@@ -203,6 +206,7 @@ impl VideoEncoder {
             counters,
             keyframe_pending: AtomicBool::new(true),
             bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps),
+            pending_kbps,
             hardware,
         })
     }
@@ -219,11 +223,17 @@ impl VideoEncoder {
         if kbps == 0 {
             return false;
         }
-        let sent = self.send(Job::Bitrate(kbps), true);
-        if sent {
-            self.bitrate_kbps.store(kbps, Ordering::Relaxed);
+        if self
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
+            return false;
         }
-        sent
+        self.pending_kbps.store(kbps, Ordering::Relaxed);
+        self.bitrate_kbps.store(kbps, Ordering::Relaxed);
+        true
     }
 
     pub fn request(&self, _need: KeyframeNeed) {
@@ -239,15 +249,12 @@ impl VideoEncoder {
         _tick: FrameTick,
     ) -> bool {
         let keyframe = self.keyframe_pending.swap(false, Ordering::Relaxed);
-        let sent = self.send(
-            Job::Frame {
-                frame: frame.clone(),
-                pts_ms,
-                duration_ms,
-                keyframe,
-            },
-            false,
-        );
+        let sent = self.send(Job::Frame {
+            frame: frame.clone(),
+            pts_ms,
+            duration_ms,
+            keyframe,
+        });
         if !sent {
             self.counters.failed.fetch_add(1, Ordering::Relaxed);
             if keyframe {
@@ -265,14 +272,12 @@ impl VideoEncoder {
         self.counters.failed.load(Ordering::Relaxed)
     }
 
-    fn send(&self, job: Job, wait: bool) -> bool {
+    /// Never blocks: a full queue drops the frame.
+    fn send(&self, job: Job) -> bool {
         let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let Some(jobs) = jobs.as_ref() else {
             return false;
         };
-        if wait {
-            return jobs.send(job).is_ok();
-        }
         match jobs.try_send(job) {
             Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,

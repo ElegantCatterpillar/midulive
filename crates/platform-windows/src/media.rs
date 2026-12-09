@@ -109,6 +109,10 @@ impl VideoSample {
             if let Ok(two_d) = buffer.cast::<IMF2DBuffer>() {
                 let mut scan0 = std::ptr::null_mut();
                 let mut pitch = 0i32;
+                // A size that no longer matches the buffer must not read past it.
+                if (two_d.GetContiguousLength()? as usize) < row * rows {
+                    return Err(fail());
+                }
                 two_d.Lock2D(&mut scan0, &mut pitch)?;
                 copy_rows(&mut packed, scan0, pitch as isize, row, rows);
                 two_d.Unlock2D()?;
@@ -170,11 +174,21 @@ impl Reader {
         unsafe {
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
             let video = if with_video && reader.SetStreamSelection(VIDEO, true).is_ok() {
-                let output = MFCreateMediaType()?;
-                output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-                output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
-                reader.SetCurrentMediaType(VIDEO, None, &output)?;
-                Some(RefCell::new(frame_size(&reader)?))
+                // A video stream that cannot be decoded still leaves its audio playable.
+                let rgb = (|| {
+                    let output = MFCreateMediaType()?;
+                    output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                    output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+                    reader.SetCurrentMediaType(VIDEO, None, &output)?;
+                    frame_size(&reader)
+                })();
+                match rgb {
+                    Ok(size) => Some(RefCell::new(size)),
+                    Err(_) => {
+                        reader.SetStreamSelection(VIDEO, false)?;
+                        None
+                    }
+                }
             } else {
                 None
             };
@@ -260,7 +274,9 @@ impl Reader {
     }
 
     /// Reads one sample of `stream`, skipping gaps; `None` at the end or on error.
+    /// The flags include those of skipped gaps, so a media type change is never lost.
     fn read(&self, stream: u32) -> Option<(u32, Duration, IMFSample)> {
+        let mut seen = 0u32;
         loop {
             let mut flags = 0u32;
             let mut time = 0i64;
@@ -280,6 +296,7 @@ impl Reader {
                 self.error.replace(Some(e));
                 return None;
             }
+            seen |= flags;
             if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
                 self.error.replace(Some(fail()));
                 return None;
@@ -290,7 +307,7 @@ impl Reader {
             if let Some(sample) = sample {
                 let pts =
                     Duration::from_nanos(u64::try_from(time).unwrap_or(0).saturating_mul(100));
-                return Some((flags, pts, sample));
+                return Some((seen, pts, sample));
             }
         }
     }
