@@ -20,11 +20,14 @@ pub struct Image {
     pub data: Vec<u8>,
 }
 
-fn first_frame(path: &str) -> windows::core::Result<IWICBitmapFrameDecode> {
+fn factory() -> windows::core::Result<IWICImagingFactory> {
     // WIC works in any apartment; a thread that is already STA keeps it.
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let factory: IWICImagingFactory =
-        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }?;
+    unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+}
+
+fn first_frame(path: &str) -> windows::core::Result<IWICBitmapFrameDecode> {
+    let factory = factory()?;
     let decoder = unsafe {
         factory.CreateDecoderFromFilename(
             &HSTRING::from(path),
@@ -46,7 +49,26 @@ pub fn size(path: &str) -> Option<(u32, u32)> {
 
 /// Decodes the first frame of the image file at `path`.
 pub fn load(path: &str) -> Result<Image, String> {
-    let frame = first_frame(path).map_err(|e| e.message().to_string())?;
+    convert(first_frame(path).map_err(|e| e.message().to_string())?)
+}
+
+/// Decodes the first frame of an image file already in memory.
+pub fn decode(bytes: &[u8]) -> Result<Image, String> {
+    let message = |e: windows::core::Error| e.message().to_string();
+    if bytes.is_empty() {
+        return Err("empty image".into());
+    }
+    let factory = factory().map_err(message)?;
+    let stream = unsafe { factory.CreateStream() }.map_err(message)?;
+    unsafe { stream.InitializeFromMemory(bytes) }.map_err(message)?;
+    let decoder = unsafe {
+        factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+    }
+    .map_err(message)?;
+    convert(unsafe { decoder.GetFrame(0) }.map_err(message)?)
+}
+
+fn convert(frame: IWICBitmapFrameDecode) -> Result<Image, String> {
     let source = unsafe { WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame) }
         .map_err(|e| e.message().to_string())?;
     let (mut width, mut height) = (0, 0);
@@ -139,6 +161,15 @@ mod tests {
         assert_eq!((image.width, image.height), (2, 1));
         assert_eq!(&image.data[..4], &[0, 0, 255, 255]);
         assert_eq!(&image.data[4..], &[128, 128, 128, 128]);
+    }
+
+    #[test]
+    fn decodes_from_memory() {
+        let image = decode(&png(1, &[&[0, 255, 0, 255]])).unwrap();
+        assert_eq!((image.width, image.height), (1, 1));
+        assert_eq!(image.data, vec![0, 255, 0, 255]);
+        assert!(decode(b"not an image").is_err());
+        assert!(decode(&[]).is_err());
     }
 
     #[test]

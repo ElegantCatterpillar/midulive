@@ -2,12 +2,15 @@
 //! and live frames with crop, "contain" fit and opacity), blends them into an RGB
 //! canvas at the target size and writes NV12 for the encoder or the preview.
 //! Image files are decoded with WIC off the render thread; text and countdowns
-//! are drawn with DirectWrite.
-//! TODO(windows): chat, masks, shadows; Direct3D 11 for speed.
+//! are drawn with DirectWrite, like the chat highlight card (see `chat`).
+//! TODO(windows): chat feed and Twitch alerts; Direct3D 11 for speed.
+
+#[path = "chat.rs"]
+mod chat;
 
 use crate::config::{
-    ChatHighlight, ChatMessage, Countdown, CountdownFont, CountdownStyle, CountdownWeight, Mask,
-    Scene, SourceKind, TwitchAlert, contain,
+    ChatHighlight, ChatMessage, ChatOverlayStyle, Countdown, CountdownFont, CountdownStyle,
+    CountdownWeight, Mask, Scene, SourceKind, TwitchAlert, contain,
 };
 use crate::engine::gpu::Renderer;
 use crate::engine::sys::{BufferPool, ColorMatrix, PixelBuffer};
@@ -21,6 +24,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Instant;
+
+use chat::{CHAT_EXIT, CHAT_RADIUS, ChatPose};
 
 /// Frame of a source and, when its background is removed, the person mask.
 pub struct SourceFrame {
@@ -136,7 +141,7 @@ pub struct TwitchLayers {
 pub struct Compositor {
     /// Natural size of each image or video source, by source id.
     pub native_sizes: HashMap<u64, (f32, f32)>,
-    /// Where the chat sits on the canvas, normalized.
+    /// Where the chat message sits on the canvas, in canvas pixels (x, y, w, h).
     pub chat_rect: Option<(f32, f32, f32, f32)>,
     canvas: (u32, u32),
     sizes_changed: bool,
@@ -149,6 +154,23 @@ pub struct Compositor {
     seen_loaded_seq: u64,
     /// Text and countdown cards by source id, redrawn only when they change.
     texts: HashMap<u64, TextCard>,
+    /// Highlighted chat message, and since when it comes in.
+    chat: Option<Arc<ChatHighlight>>,
+    chat_since: Option<Instant>,
+    /// The previous message while it goes away: since when, and from where.
+    chat_leaving: Option<(Arc<ChatHighlight>, Instant, ChatPose)>,
+    /// Instant of the frame being composed.
+    clock: Instant,
+    /// The rested state (fully in or fully out) is still to be composed.
+    chat_settling: bool,
+    /// Chat cards by source id: message, wrap width and drawn card.
+    chats: HashMap<u64, ChatCard>,
+}
+
+struct ChatCard {
+    chat: Arc<ChatHighlight>,
+    wrap: f32,
+    raster: Option<Arc<Raster>>,
 }
 
 impl Compositor {
@@ -164,6 +186,12 @@ impl Compositor {
             cache: Rc::default(),
             seen_loaded_seq: 0,
             texts: HashMap::new(),
+            chat: None,
+            chat_since: None,
+            chat_leaving: None,
+            clock: Instant::now(),
+            chat_settling: false,
+            chats: HashMap::new(),
         }
     }
 
@@ -198,7 +226,7 @@ impl Compositor {
         self.cache.borrow_mut().images.clear();
     }
 
-    pub fn retain_sources(&mut self, keep: &HashMap<u64, bool>, _chat: Option<Arc<ChatHighlight>>) {
+    pub fn retain_sources(&mut self, keep: &HashMap<u64, bool>, chat: Option<Arc<ChatHighlight>>) {
         let previous = self.native_sizes.len();
         self.native_sizes.retain(|id, _| keep.contains_key(id));
         self.cache
@@ -206,7 +234,28 @@ impl Compositor {
             .images
             .retain(|id, _| keep.get(id) == Some(&true));
         self.texts.retain(|id, _| keep.get(id) == Some(&true));
+        self.chats.retain(|id, _| keep.get(id) == Some(&true));
         self.sizes_changed |= self.native_sizes.len() != previous;
+        // A new message comes in once the previous one has gone away; the same
+        // message with new details (its picture arrived) just redraws.
+        let chat_changed = self.chat != chat;
+        let same_message =
+            matches!((&self.chat, &chat), (Some(old), Some(new)) if old.key == new.key);
+        if chat_changed && !same_message {
+            let pose = self.chat_entrance();
+            if let Some(old) = self.chat.take().filter(|_| pose.opacity > 0.0) {
+                self.chat_leaving = Some((old, self.clock, pose));
+            }
+            let free = self
+                .chat_leaving
+                .as_ref()
+                .map_or(self.clock, |(_, since, _)| {
+                    self.clock.max(*since + CHAT_EXIT)
+                });
+            self.chat_since = chat.is_some().then_some(free);
+            self.chat_settling = true;
+        }
+        self.chat = chat;
     }
 
     pub fn set_twitch_alert(&mut self, _alert: Option<Arc<TwitchAlert>>) {}
@@ -280,7 +329,11 @@ impl Compositor {
                     )
                     .map(Content::Raster)
                 }
-                // TODO(windows): chat and alerts.
+                SourceKind::Chat(style) => {
+                    self.push_chat(&mut layers, source, style);
+                    continue;
+                }
+                // TODO(windows): chat feed and Twitch alerts.
                 _ => None,
             };
             let Some(content) = content else { continue };
@@ -350,7 +403,149 @@ impl Compositor {
                 },
             });
         }
+        self.chat_settling &= self.chat_animating();
         layers
+    }
+
+    /// The highlighted chat message of a "Chat individual" source, with its
+    /// soft shadow, coming in or going away.
+    fn push_chat(
+        &mut self,
+        layers: &mut Vec<Layer>,
+        source: &crate::config::Source,
+        style: &ChatOverlayStyle,
+    ) {
+        let Some((chat, pose)) = self.shown_chat() else {
+            // It is gone (or there was none): its card is not needed.
+            self.chats.remove(&source.id);
+            return;
+        };
+        let wrap = source.w.max(120.0);
+        let cached = self
+            .chats
+            .get(&source.id)
+            .filter(|card| card.chat == chat && card.wrap == wrap)
+            .map(|card| card.raster.clone());
+        let raster = match cached {
+            Some(raster) => raster,
+            None => {
+                let drawing = Instant::now();
+                let raster =
+                    chat::chat_card(&chat, style, wrap).and_then(|card| match card.draw() {
+                        Ok(image) => Some(Arc::new(Raster {
+                            width: image.width as usize,
+                            height: image.height as usize,
+                            data: image.data,
+                        })),
+                        Err(e) => {
+                            log::warn!("Could not draw the chat message: {e}");
+                            None
+                        }
+                    });
+                self.chats.insert(
+                    source.id,
+                    ChatCard {
+                        chat: chat.clone(),
+                        wrap,
+                        raster: raster.clone(),
+                    },
+                );
+                // Drawing time is not taken from its entrance, so it does not start with a jump.
+                if let Some(since) = &mut self.chat_since {
+                    *since += drawing.elapsed();
+                }
+                raster
+            }
+        };
+        let Some(raster) = raster else { return };
+        let (iw, ih) = (raster.width as f32, raster.height as f32);
+        if iw < 1.0 || ih < 1.0 {
+            return;
+        }
+        self.note_size(source.id, (iw, ih));
+        // Scaled down if it does not fit its rectangle; only moved while animating,
+        // because resizing text every frame makes it shake.
+        let fit = (source.w / iw).min(source.h / ih).min(1.0);
+        let opacity = source.opacity * pose.opacity;
+        let (w, h) = (iw * fit, ih * fit);
+        // Landscape: at the bottom-left corner of its rectangle (grows upwards);
+        // portrait: centered in it.
+        let (x, y) = if self.canvas.1 > self.canvas.0 {
+            (
+                source.x + (source.w - w) / 2.0,
+                source.y + (source.h - h) / 2.0,
+            )
+        } else {
+            (source.x, source.y + source.h - h)
+        };
+        if self.chat.is_some() {
+            self.chat_rect = Some((x, y, w, h));
+        }
+        let y = y + pose.drop * (h * 0.4).clamp(16.0, 64.0);
+        // Soft shadow with the card's shape, so it reads over whatever it covers.
+        let size = style.size.clamp(8.0, 400.0) * fit;
+        let blur = (size * 0.6).clamp(6.0, 48.0);
+        layers.push(Layer {
+            content: Content::Color(0),
+            x: x - blur * 1.5,
+            y: y - blur * 1.5 + blur * 0.45,
+            w: w + blur * 3.0,
+            h: h + blur * 3.0,
+            opacity,
+            region: FULL_REGION,
+            fx: Fx {
+                shape: Some(Shape {
+                    w,
+                    h,
+                    radius: size * CHAT_RADIUS,
+                    border: 0.0,
+                    border_rgb: 0,
+                }),
+                shadow: Some((blur, 0.45)),
+            },
+        });
+        layers.push(Layer {
+            content: Content::Raster(raster),
+            x,
+            y,
+            w,
+            h,
+            opacity,
+            region: FULL_REGION,
+            fx: Fx::default(),
+        });
+    }
+
+    /// How far the chat message has come in.
+    fn chat_entrance(&self) -> ChatPose {
+        self.chat_since.map_or(ChatPose::RESTED, |since| {
+            ChatPose::entering(self.clock.saturating_duration_since(since))
+        })
+    }
+
+    /// The chat message to draw and where: the one going away or, once it has
+    /// left, the current one.
+    fn shown_chat(&self) -> Option<(Arc<ChatHighlight>, ChatPose)> {
+        if let Some((chat, since, from)) = &self.chat_leaving
+            && let Some(pose) = from.leaving(self.clock.saturating_duration_since(*since))
+        {
+            return Some((chat.clone(), pose));
+        }
+        self.chat
+            .as_ref()
+            .map(|chat| (chat.clone(), self.chat_entrance()))
+    }
+
+    fn chat_animating(&self) -> bool {
+        match &self.chat {
+            Some(_) => self
+                .chat_since
+                .is_some_and(|since| self.clock < since + chat::CHAT_ENTRANCE),
+            None => self
+                .chat_leaving
+                .as_ref()
+                .is_some_and(|(_, since, _)| self.clock < *since + CHAT_EXIT),
+        }
     }
 
     /// The card of a text source, drawn again only when its text or style changes.
@@ -453,18 +648,23 @@ impl Compositor {
         self.cache.borrow().loaded_seq != self.seen_loaded_seq
     }
 
-    pub fn set_clock(&mut self, _tick: Instant) {}
+    /// Sets the time of the chat animations: `tick` is the instant of the frame.
+    pub fn set_clock(&mut self, tick: Instant) {
+        self.clock = tick;
+    }
 
+    /// The chat message is still coming in or going away: compose every frame.
     pub fn animating(&self) -> bool {
-        false
+        self.chat_animating()
     }
 
     pub fn update_feeds(&mut self, _messages: &Arc<Vec<ChatMessage>>, _live: bool) -> bool {
         false
     }
 
+    /// The rested state (fully in or fully out) is still to be composed.
     pub fn needs_chat_settle(&self) -> bool {
-        false
+        self.chat_settling
     }
 
     pub fn render(&mut self, layers: &[Layer], target: Target) -> Option<PixelBuffer> {
@@ -1089,6 +1289,118 @@ mod tests {
         let mut comp = Compositor::new(MetalResources::prepare().unwrap());
         comp.set_canvas(w, h);
         comp
+    }
+
+    /// The two layers of the chat message: its shadow and the card.
+    fn chat_layers(comp: &mut Compositor, scene: &Scene) -> (Layer, Layer) {
+        let mut layers = comp.compose_at(scene, 0, |_| None);
+        assert_eq!(layers.len(), 2, "shadow and card");
+        let card = layers.pop().unwrap();
+        (layers.pop().unwrap(), card)
+    }
+
+    #[test]
+    fn chat_enters_animated_and_centers_on_vertical() {
+        use chat::CHAT_ENTRANCE;
+        let mut comp = compositor(1920, 1080);
+        let mut scene = Scene::new("Chat");
+        scene.sources.push(Source::new(
+            "Chat",
+            SourceKind::Chat(Default::default()),
+            (1920, 1080),
+        ));
+        let keep = HashMap::from([(scene.sources[0].id, true)]);
+        let chat = ChatHighlight {
+            name: "midu".into(),
+            color: 0xFFD600,
+            text: "Hola".into(),
+            ..Default::default()
+        };
+        comp.retain_sources(&keep, Some(Arc::new(chat.clone())));
+        assert!(comp.animating());
+        let (_, entering) = chat_layers(&mut comp, &scene);
+        assert!(
+            entering.opacity < 0.5,
+            "starts almost transparent: {}",
+            entering.opacity
+        );
+        // It is in: in place, at the bottom-left corner.
+        comp.clock = comp.chat_since.unwrap() + CHAT_ENTRANCE;
+        assert!(!comp.animating());
+        let (shadow, card) = chat_layers(&mut comp, &scene);
+        let source = &scene.sources[0];
+        assert_eq!((card.opacity, shadow.opacity), (1.0, 1.0));
+        assert_eq!((card.x, card.y + card.h), (source.x, source.y + source.h));
+        assert_eq!(comp.chat_rect, Some((card.x, card.y, card.w, card.h)));
+        assert!(entering.y > card.y && entering.w == card.w, "it only rises");
+        // The same message does not animate again, not even when its avatar arrives.
+        comp.retain_sources(&keep, Some(Arc::new(chat.clone())));
+        assert!(!comp.animating());
+        let with_avatar = ChatHighlight {
+            avatar: Some([0u8; 4].into()),
+            ..chat.clone()
+        };
+        comp.retain_sources(&keep, Some(Arc::new(with_avatar)));
+        assert!(!comp.animating());
+        let other = ChatHighlight {
+            key: 1,
+            text: "Otro".into(),
+            ..chat
+        };
+        comp.retain_sources(&keep, Some(Arc::new(other)));
+        assert!(comp.animating());
+        // Before it comes in, the previous one goes away from where it was.
+        let (_, replaced) = chat_layers(&mut comp, &scene);
+        assert_eq!((replaced.y, replaced.opacity), (card.y, 1.0));
+        comp.clock += CHAT_EXIT;
+        assert_eq!(chat_layers(&mut comp, &scene).1.opacity, 0.0);
+        comp.clock = comp.chat_since.unwrap() + CHAT_ENTRANCE;
+        let (_, card) = chat_layers(&mut comp, &scene);
+        assert!(card.opacity == 1.0 && !comp.animating() && !comp.needs_chat_settle());
+        // Removed, it leaves with the reverse animation and stops being drawn.
+        comp.retain_sources(&keep, None);
+        chat_layers(&mut comp, &scene);
+        assert!(comp.animating() && comp.needs_chat_settle());
+        comp.clock += CHAT_EXIT / 2;
+        let (_, leaving) = chat_layers(&mut comp, &scene);
+        assert!(
+            leaving.opacity > 0.3 && leaving.opacity < 0.8 && leaving.y > card.y,
+            "half gone: {}",
+            leaving.opacity
+        );
+        comp.clock += CHAT_EXIT;
+        assert!(
+            !comp.animating() && comp.needs_chat_settle(),
+            "the frame without it is pending"
+        );
+        assert!(comp.compose_at(&scene, 0, |_| None).is_empty() && !comp.needs_chat_settle());
+        assert_eq!(comp.chat_rect, None);
+        comp.retain_sources(
+            &keep,
+            Some(Arc::new(ChatHighlight {
+                text: "Otro".into(),
+                ..Default::default()
+            })),
+        );
+        // Portrait: centered in its box.
+        comp.set_canvas(1080, 1920);
+        comp.chat_since = None;
+        scene.sources[0] = Source {
+            id: scene.sources[0].id,
+            ..Source::new("Chat", SourceKind::Chat(Default::default()), (1080, 1920))
+        };
+        let (_, card) = chat_layers(&mut comp, &scene);
+        let source = &scene.sources[0];
+        assert!(((card.x + card.w / 2.0) - (source.x + source.w / 2.0)).abs() < 0.5);
+        assert!(((card.y + card.h / 2.0) - (source.y + source.h / 2.0)).abs() < 0.5);
+        // The card really is drawn: its middle is the dark box at 92 %.
+        let frame = comp.render(&[card.clone()], Target::Program).unwrap();
+        let (cx, cy) = ((card.x + card.w / 2.0) as usize, (card.y + 4.0) as usize);
+        assert!(
+            luma_at(&frame, cx, cy) < 40,
+            "dark card: {}",
+            luma_at(&frame, cx, cy)
+        );
     }
 
     #[test]

@@ -1,13 +1,15 @@
-//! Single-line text drawn with DirectWrite and Direct2D into a WIC bitmap.
+//! Text and cards (rounded fills, images and text runs) drawn with DirectWrite
+//! and Direct2D into a WIC bitmap.
 
 use crate::wic::Image;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE,
-    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Factory,
+    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -107,25 +109,197 @@ pub fn render(
     if text.is_empty() {
         return Err("empty text".into());
     }
-    let message = |e: windows::core::Error| e.message().to_string();
-    let (layout, width, height) = layout(text, font).map_err(message)?;
+    let (_, width, height) = layout(text, font).map_err(message)?;
     let (cw, ch) = card_size(width, height, backdrop)
         .ok_or_else(|| format!("unsupported text size {width}x{height}"))?;
+    let pad = backdrop.map_or(0.0, |b| b.padding.clamp(0.0, 1000.0).round());
+    let mut paints = Vec::new();
+    if let Some(backdrop) = backdrop {
+        paints.push(Paint::Fill {
+            rect: Rect::new(0.0, 0.0, cw as f32, ch as f32),
+            rgb: backdrop.rgb,
+            alpha: backdrop.opacity,
+            radius: backdrop.radius,
+        });
+    }
+    paints.push(Paint::Text {
+        text,
+        font,
+        rgb,
+        x: pad,
+        y: pad,
+    });
+    draw_card(cw, ch, &paints, 0.0)
+}
+
+fn message(e: windows::core::Error) -> String {
+    e.message().to_string()
+}
+
+/// Rectangle in pixels, from the top-left corner of the card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+}
+
+/// One thing drawn on a card, in order.
+pub enum Paint<'a> {
+    /// Rounded rectangle of a solid color.
+    Fill {
+        rect: Rect,
+        rgb: u32,
+        alpha: f32,
+        radius: f32,
+    },
+    /// Image stretched to `rect`, its corners rounded by `radius`.
+    Image {
+        image: &'a Image,
+        rect: Rect,
+        radius: f32,
+    },
+    /// One line of text whose layout box starts at (x, y).
+    Text {
+        text: &'a str,
+        font: &'a Font,
+        rgb: u32,
+        x: f32,
+        y: f32,
+    },
+}
+
+/// Draws `paints` in order on a clear `width` x `height` card, in premultiplied
+/// BGRA. With `shadow` > 0, images and text cast a soft black shadow of that
+/// blur, slightly below them; fills do not.
+pub fn draw_card(width: u32, height: u32, paints: &[Paint], shadow: f32) -> Result<Image, String> {
+    if width == 0 || height == 0 || width as f32 > MAX_SIDE || height as f32 > MAX_SIDE {
+        return Err(format!("unsupported card size {width}x{height}"));
+    }
+    let shadow = if shadow.is_finite() {
+        shadow.clamp(0.0, 200.0)
+    } else {
+        0.0
+    };
+    let casts = |p: &&Paint| !matches!(p, Paint::Fill { .. });
+    let data = if shadow > 0.0 && paints.iter().any(|p| casts(&p)) {
+        let fills: Vec<&Paint> = paints.iter().filter(|p| !casts(p)).collect();
+        let front: Vec<&Paint> = paints.iter().filter(casts).collect();
+        let mut data = paint(width, height, &fills)?;
+        let front = paint(width, height, &front)?;
+        let cast = cast_shadow(&front, width as usize, height as usize, shadow);
+        over(&mut data, &cast);
+        over(&mut data, &front);
+        data
+    } else {
+        paint(width, height, &paints.iter().collect::<Vec<_>>())?
+    };
+    Ok(Image {
+        width,
+        height,
+        data,
+    })
+}
+
+/// `src` over `dst`, both premultiplied BGRA of the same size.
+fn over(dst: &mut [u8], src: &[u8]) {
+    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        let keep = 255 - s[3] as u32;
+        for i in 0..4 {
+            d[i] = (s[i] as u32 + (d[i] as u32 * keep + 127) / 255).min(255) as u8;
+        }
+    }
+}
+
+/// Black shadow of the alpha of `front`: blurred (three box passes, about a
+/// gaussian of `blur / 2`), moved down by a quarter of `blur`, at 90%.
+fn cast_shadow(front: &[u8], w: usize, h: usize, blur: f32) -> Vec<u8> {
+    let mut alpha: Vec<f32> = front.chunks_exact(4).map(|p| p[3] as f32).collect();
+    let radius = ((blur / 2.0).round() as usize).max(1);
+    let mut line = Vec::new();
+    for _ in 0..3 {
+        for y in 0..h {
+            line.clear();
+            line.extend((0..w).map(|x| alpha[y * w + x]));
+            box_blur(&line, radius, |x, v| alpha[y * w + x] = v);
+        }
+        for x in 0..w {
+            line.clear();
+            line.extend((0..h).map(|y| alpha[y * w + x]));
+            box_blur(&line, radius, |y, v| alpha[y * w + x] = v);
+        }
+    }
+    let dy = (blur * 0.25).round() as usize;
+    let mut out = vec![0u8; w * h * 4];
+    for y in dy..h {
+        for x in 0..w {
+            out[(y * w + x) * 4 + 3] = (alpha[(y - dy) * w + x] * 0.9).round().min(255.0) as u8;
+        }
+    }
+    out
+}
+
+/// Mean of each value and its `radius` neighbours on each side (outside is 0).
+fn box_blur(values: &[f32], radius: usize, mut put: impl FnMut(usize, f32)) {
+    let n = values.len();
+    let mut sum: f32 = values.iter().take(radius + 1).sum();
+    let width = (radius * 2 + 1) as f32;
+    for i in 0..n {
+        put(i, sum / width);
+        if let Some(v) = values.get(i + radius + 1) {
+            sum += v;
+        }
+        if i >= radius {
+            sum -= values[i - radius];
+        }
+    }
+}
+
+fn rounded(rect: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
+    let radius = radius.max(0.0).min(rect.w.min(rect.h) / 2.0);
+    D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: rect.x,
+            top: rect.y,
+            right: rect.x + rect.w,
+            bottom: rect.y + rect.h,
+        },
+        radiusX: radius,
+        radiusY: radius,
+    }
+}
+
+/// Draws `paints` on a clear bitmap and returns its premultiplied BGRA.
+fn paint(width: u32, height: u32, paints: &[&Paint]) -> Result<Vec<u8>, String> {
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let wic: IWICImagingFactory =
         unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
             .map_err(message)?;
-    let bitmap =
-        unsafe { wic.CreateBitmap(cw, ch, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad) }
-            .map_err(message)?;
+    let bitmap = unsafe {
+        wic.CreateBitmap(
+            width,
+            height,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapCacheOnLoad,
+        )
+    }
+    .map_err(message)?;
     let d2d: ID2D1Factory =
         unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }.map_err(message)?;
+    let pixel_format = D2D1_PIXEL_FORMAT {
+        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+    };
     let properties = D2D1_RENDER_TARGET_PROPERTIES {
         r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        pixelFormat: D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-        },
+        pixelFormat: pixel_format,
         dpiX: 96.0,
         dpiY: 96.0,
         usage: D2D1_RENDER_TARGET_USAGE_NONE,
@@ -133,47 +307,103 @@ pub fn render(
     };
     let target =
         unsafe { d2d.CreateWicBitmapRenderTarget(&bitmap, &properties) }.map_err(message)?;
-    let pad = backdrop.map_or(0.0, |b| b.padding.clamp(0.0, 1000.0).round());
     unsafe {
         target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         target.BeginDraw();
         target.Clear(Some(&color(0, 0.0)));
-        if let Some(backdrop) = backdrop {
-            let (w, h) = (cw as f32, ch as f32);
-            let radius = backdrop.radius.max(0.0).min(w.min(h) / 2.0);
-            let brush = target
-                .CreateSolidColorBrush(&color(backdrop.rgb, backdrop.opacity.clamp(0.0, 1.0)), None)
-                .map_err(message)?;
-            let rect = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: w,
-                    bottom: h,
-                },
-                radiusX: radius,
-                radiusY: radius,
-            };
-            target.FillRoundedRectangle(&rect, &brush);
-        }
-        let brush = target
-            .CreateSolidColorBrush(&color(rgb, 1.0), None)
-            .map_err(message)?;
-        target.DrawTextLayout(
-            windows_numerics::Vector2 { X: pad, Y: pad },
-            &layout,
-            &brush,
-            D2D1_DRAW_TEXT_OPTIONS_NONE,
-        );
-        target.EndDraw(None, None).map_err(message)?;
     }
-    let mut data = vec![0u8; cw as usize * ch as usize * 4];
-    unsafe { bitmap.CopyPixels(std::ptr::null(), cw * 4, &mut data) }.map_err(message)?;
-    Ok(Image {
-        width: cw,
-        height: ch,
-        data,
-    })
+    let drawn = paints
+        .iter()
+        .try_for_each(|p| unsafe { paint_one(&target, p, pixel_format) });
+    // EndDraw always runs, so the target is left in a valid state.
+    let ended = unsafe { target.EndDraw(None, None) }.map_err(message);
+    drawn?;
+    ended?;
+    let mut data = vec![0u8; width as usize * height as usize * 4];
+    unsafe { bitmap.CopyPixels(std::ptr::null(), width * 4, &mut data) }.map_err(message)?;
+    Ok(data)
+}
+
+unsafe fn paint_one(
+    target: &ID2D1RenderTarget,
+    paint: &Paint,
+    pixel_format: D2D1_PIXEL_FORMAT,
+) -> Result<(), String> {
+    unsafe {
+        match *paint {
+            Paint::Fill {
+                rect,
+                rgb,
+                alpha,
+                radius,
+            } => {
+                let brush = target
+                    .CreateSolidColorBrush(&color(rgb, alpha.clamp(0.0, 1.0)), None)
+                    .map_err(message)?;
+                target.FillRoundedRectangle(&rounded(rect, radius), &brush);
+            }
+            Paint::Image {
+                image,
+                rect,
+                radius,
+            } => {
+                if image.width == 0 || image.height == 0 || rect.w <= 0.0 || rect.h <= 0.0 {
+                    return Ok(());
+                }
+                let properties = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: pixel_format,
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                };
+                let bitmap = target
+                    .CreateBitmap(
+                        D2D_SIZE_U {
+                            width: image.width,
+                            height: image.height,
+                        },
+                        Some(image.data.as_ptr().cast()),
+                        image.width * 4,
+                        &properties,
+                    )
+                    .map_err(message)?;
+                let brush = target
+                    .CreateBitmapBrush(&bitmap, None, None)
+                    .map_err(message)?;
+                // The brush maps the whole image onto `rect`.
+                brush.SetTransform(&windows_numerics::Matrix3x2 {
+                    M11: rect.w / image.width as f32,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: rect.h / image.height as f32,
+                    M31: rect.x,
+                    M32: rect.y,
+                });
+                target.FillRoundedRectangle(&rounded(rect, radius), &brush);
+            }
+            Paint::Text {
+                text,
+                font,
+                rgb,
+                x,
+                y,
+            } => {
+                if text.is_empty() {
+                    return Ok(());
+                }
+                let (layout, _, _) = layout(text, font).map_err(message)?;
+                let brush = target
+                    .CreateSolidColorBrush(&color(rgb, 1.0), None)
+                    .map_err(message)?;
+                target.DrawTextLayout(
+                    windows_numerics::Vector2 { X: x, Y: y },
+                    &layout,
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -233,6 +463,93 @@ mod tests {
         // Rounded corner stays clear; the padding is half-opaque black.
         assert_eq!(pixel(0, 0)[3], 0);
         assert_eq!(pixel(image.width / 2, 2), vec![0, 0, 0, 128]);
+    }
+
+    fn pixel(image: &Image, x: u32, y: u32) -> [u8; 4] {
+        let i = (y * image.width + x) as usize * 4;
+        image.data[i..i + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn card_draws_fills_images_and_text_in_order() {
+        let red = Image {
+            width: 2,
+            height: 2,
+            data: [0, 0, 255, 255].repeat(4),
+        };
+        let font = bold(20.0);
+        let paints = [
+            Paint::Fill {
+                rect: Rect::new(0.0, 0.0, 100.0, 60.0),
+                rgb: 0x0000FF,
+                alpha: 1.0,
+                radius: 20.0,
+            },
+            Paint::Image {
+                image: &red,
+                rect: Rect::new(10.0, 10.0, 40.0, 40.0),
+                radius: 20.0,
+            },
+            Paint::Text {
+                text: "W",
+                font: &font,
+                rgb: 0x00FF00,
+                x: 60.0,
+                y: 15.0,
+            },
+        ];
+        let card = draw_card(100, 60, &paints, 0.0).unwrap();
+        assert_eq!((card.width, card.height), (100, 60));
+        // Rounded corner stays clear; the fill is blue around the image.
+        assert_eq!(pixel(&card, 0, 0)[3], 0);
+        assert_eq!(pixel(&card, 50, 2), [255, 0, 0, 255]);
+        // The image is stretched into a circle: center red, its corner still blue.
+        assert_eq!(pixel(&card, 30, 30), [0, 0, 255, 255]);
+        assert_eq!(pixel(&card, 11, 11), [255, 0, 0, 255]);
+        // Some text pixels are green.
+        assert!(card.data.as_chunks::<4>().0.contains(&[0, 255, 0, 255]));
+    }
+
+    #[test]
+    fn shadow_darkens_below_text_but_not_far_away() {
+        let font = bold(30.0);
+        let text = [Paint::Text {
+            text: "I",
+            font: &font,
+            rgb: 0xFFFFFF,
+            x: 40.0,
+            y: 10.0,
+        }];
+        let plain = draw_card(100, 80, &text, 0.0).unwrap();
+        let shaded = draw_card(100, 80, &text, 12.0).unwrap();
+        let ink = |image: &Image| {
+            image
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[3] > 0)
+                .count()
+        };
+        assert!(ink(&shaded) > ink(&plain) * 2);
+        // Black shadow with alpha only, away from the glyph; far corners stay clear.
+        assert!(
+            shaded
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|&[b, g, r, a]| a > 0 && b == 0 && g == 0 && r == 0)
+        );
+        assert_eq!(pixel(&shaded, 0, 0)[3], 0);
+        assert_eq!(pixel(&shaded, 99, 79)[3], 0);
+    }
+
+    #[test]
+    fn card_rejects_empty_or_huge_sizes() {
+        assert!(draw_card(0, 10, &[], 0.0).is_err());
+        assert!(draw_card(10, 20000, &[], 0.0).is_err());
+        assert_eq!(draw_card(3, 2, &[], 5.0).unwrap().data, vec![0; 24]);
     }
 
     #[test]
