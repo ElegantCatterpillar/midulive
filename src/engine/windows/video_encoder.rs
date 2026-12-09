@@ -231,6 +231,10 @@ impl VideoEncoder {
         {
             return false;
         }
+        // A worker that already exited would never apply it.
+        if self.worker.as_ref().is_none_or(|w| w.is_finished()) {
+            return false;
+        }
         self.pending_kbps.store(kbps, Ordering::Relaxed);
         self.bitrate_kbps.store(kbps, Ordering::Relaxed);
         true
