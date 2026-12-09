@@ -362,6 +362,13 @@ fn save_png(frame: Option<crate::engine::sys::PixelBuffer>, path: &str) {
         eprintln!("sin frame para {path}");
         return;
     };
+    // TODO(windows): escribir el PNG con WIC.
+    #[cfg(windows)]
+    {
+        let _ = frame;
+        eprintln!("no se pudo guardar {path}: sin soporte en Windows");
+    }
+    #[cfg(target_os = "macos")]
     objc2::rc::autoreleasepool(|_| {
         match platform::ci::write_png(&frame, path) {
             Ok(()) => println!("PNG {path}"),

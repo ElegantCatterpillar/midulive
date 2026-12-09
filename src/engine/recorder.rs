@@ -178,9 +178,19 @@ impl Recorder {
 const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const SPACE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[cfg(unix)]
+fn free_bytes(dir: &Path) -> Option<u64> {
+    let stats = rustix::fs::statvfs(dir).ok()?;
+    Some(stats.f_bavail.saturating_mul(stats.f_frsize))
+}
+
+#[cfg(windows)]
+fn free_bytes(dir: &Path) -> Option<u64> {
+    platform::fs::free_bytes(dir)
+}
+
 fn check_free_space(dir: &Path) -> std::io::Result<()> {
-    let Ok(stats) = rustix::fs::statvfs(dir) else { return Ok(()) };
-    let free = stats.f_bavail.saturating_mul(stats.f_frsize);
+    let Some(free) = free_bytes(dir) else { return Ok(()) };
     if free < MIN_FREE_BYTES {
         let gb = free as f64 / 1e9;
         return Err(std::io::Error::other(trf!(

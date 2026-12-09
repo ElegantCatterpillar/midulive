@@ -5,6 +5,10 @@
 //! los frameworks del sistema) vive en `crates/platform`, tras APIs seguras.
 #![forbid(unsafe_code)]
 
+// The Windows backend exposes the same `platform::…` API as the macOS crate.
+#[cfg(windows)]
+extern crate platform_windows as platform;
+
 #[macro_use]
 mod i18n;
 mod config;
@@ -15,6 +19,17 @@ mod selftest;
 mod twitch;
 mod youtube;
 mod ui;
+
+/// Pool de autorelease de Objective-C en macOS; en Windows sólo ejecuta `f`.
+#[cfg(target_os = "macos")]
+pub fn autoreleasepool<R>(f: impl FnOnce() -> R) -> R {
+    objc2::rc::autoreleasepool(|_| f())
+}
+
+#[cfg(windows)]
+pub fn autoreleasepool<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
 
 fn main() {
     // WebKit (fuentes de navegador) usa en este proceso su propio asignador, cuyo
@@ -28,13 +43,15 @@ fn main() {
     // modo (`cargo run`, terminal), el proceso se reemplaza a sí mismo con ella
     // (`exec`, mismo PID): cambiar el entorno en marcha no es seguro, porque los
     // frameworks del sistema ya han creado hilos que podrían leerlo a la vez.
+    #[cfg(target_os = "macos")]
     if std::env::var_os("Malloc").is_none() {
         relaunch_with_env("Malloc", "1");
     }
     logging::init();
     log::info!(
-        "Midulive {} · macOS {} · {}",
+        "Midulive {} · {} {} · {}",
         env!("CARGO_PKG_VERSION"),
+        if cfg!(windows) { "Windows" } else { "macOS" },
         platform::process::sysctl_string("kern.osproductversion").unwrap_or_default(),
         platform::process::sysctl_string("machdep.cpu.brand_string").unwrap_or_default(),
     );
@@ -46,17 +63,30 @@ fn main() {
         // La prueba corre en un hilo; el principal atiende el run loop como en la app real
         // (AVFoundation lo necesita para entregar muestras).
         std::thread::spawn(move || std::process::exit(selftest::run(&args)));
-        // Las fuentes de navegador necesitan NSApplication (sin icono en el Dock).
-        if let Some(mtm) = objc2::MainThreadMarker::new() {
-            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-            app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
+        #[cfg(target_os = "macos")]
+        run_main_loop();
+        #[cfg(windows)]
+        loop {
+            std::thread::park();
         }
-        objc2_core_foundation::CFRunLoop::run();
+        #[allow(unreachable_code)]
         return;
     }
     ui::run();
 }
 
+/// Runs the AppKit main run loop for `--selftest` (AVFoundation needs it to deliver samples).
+#[cfg(target_os = "macos")]
+fn run_main_loop() {
+    // Las fuentes de navegador necesitan NSApplication (sin icono en el Dock).
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
+    }
+    objc2_core_foundation::CFRunLoop::run();
+}
+
+#[cfg(target_os = "macos")]
 /// Reemplaza el proceso por el mismo ejecutable, con los mismos argumentos y
 /// `key=value` en el entorno. Sólo vuelve si no se pudo (y se sigue sin ella).
 fn relaunch_with_env(key: &str, value: &str) {

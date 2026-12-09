@@ -1,0 +1,12 @@
+//! Windows counterpart of `midulive-platform`.
+//!
+//! Exposes the same module and function names the app uses on macOS, so shared
+//! code calls `platform::process::…` on both systems. Everything `unsafe` lives
+//! in this crate.
+
+pub mod cg;
+pub mod fs;
+pub mod input;
+pub mod iokit;
+pub mod locale;
+pub mod process;

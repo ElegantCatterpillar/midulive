@@ -3953,6 +3953,7 @@ dependencies = [
  "gpui-pre",
  "log",
  "midulive-platform",
+ "midulive-platform-windows",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
@@ -3998,6 +3999,14 @@ dependencies = [
  "objc2-video-toolbox",
  "objc2-vision",
  "objc2-web-kit",
+]
+
+[[package]]
+name = "midulive-platform-windows"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "windows 0.62.2",
 ]
 
 [[package]]

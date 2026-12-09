@@ -7,7 +7,11 @@ use anyhow::{Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender};
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
+#[cfg(unix)]
 use std::os::fd::AsFd;
+#[cfg(not(unix))]
+use std::net::TcpStream as UnixStream;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -128,7 +132,7 @@ pub fn connect(client: Arc<Client>, login: String, events: async_channel::Sender
     let (outgoing, rx) = crossbeam_channel::bounded(32);
     let stop = Arc::new(AtomicBool::new(false));
     // Sin el par de sockets, el hilo se despierta cada `POLL` (como antes).
-    let pair = UnixStream::pair()
+    let pair = wake_pair()
         .and_then(|(a, b)| {
             a.set_nonblocking(true)?;
             b.set_nonblocking(true)?;
@@ -311,8 +315,26 @@ fn session(
     }
 }
 
+/// Par de sockets del despertador. En Windows no hay `socketpair`: el hilo
+/// vuelve al sondeo cada `POLL`.
+#[cfg(unix)]
+fn wake_pair() -> std::io::Result<(UnixStream, UnixStream)> {
+    UnixStream::pair()
+}
+
+#[cfg(not(unix))]
+fn wake_pair() -> std::io::Result<(UnixStream, UnixStream)> {
+    Err(std::io::Error::new(ErrorKind::Unsupported, "no socketpair on this platform"))
+}
+
+#[cfg(not(unix))]
+fn socket_ready<S>(_sock: &S, _wake: &UnixStream, _waker: &Waker, _timeout: Duration) -> bool {
+    true
+}
+
 /// Espera a que `sock` tenga datos (o se cierre), a que se despierte el hilo o
 /// a que pase `timeout`. `true` sólo si hay algo que leer del socket.
+#[cfg(unix)]
 fn socket_ready(sock: &impl AsFd, wake: &UnixStream, waker: &Waker, timeout: Duration) -> bool {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let mut fds = [PollFd::new(sock, PollFlags::IN), PollFd::new(wake, PollFlags::IN)];
@@ -541,6 +563,7 @@ fn to_event(msg: &IrcMessage, channel: &str) -> Option<ChatEvent> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn idle_connection_sleeps_until_data_or_wake() {
         let (mut server, sock) = UnixStream::pair().unwrap();

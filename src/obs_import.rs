@@ -72,6 +72,10 @@ impl Machine for System {
         if !Path::new(path).is_file() {
             return None;
         }
+        // TODO(windows): leer el tamaño con Media Foundation.
+        #[cfg(windows)]
+        return None;
+        #[cfg(target_os = "macos")]
         objc2::rc::autoreleasepool(|_| {
             let (size, turn) = platform::av::Asset::open(path).video_geometry()?;
             // Vídeos grabados en vertical: la transformación gira 90°.
@@ -85,6 +89,13 @@ impl Machine for System {
     }
 }
 
+// TODO(windows): enumerar monitores (EnumDisplayMonitors) para mapear las capturas de OBS.
+#[cfg(windows)]
+fn system_displays() -> Vec<ObsDisplay> {
+    Vec::new()
+}
+
+#[cfg(target_os = "macos")]
 fn system_displays() -> Vec<ObsDisplay> {
     use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode};
 
@@ -1150,6 +1161,23 @@ pub fn cli(args: &[String]) -> i32 {
 }
 
 /// ¿Hay otra instancia de Midulive (la app, no esta orden) en marcha?
+#[cfg(windows)]
+fn app_running() -> bool {
+    let own = std::process::id().to_string();
+    // CSV sin cabecera: "midulive.exe","1234",...
+    std::process::Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq midulive.exe", "/FO", "CSV", "/NH"])
+        .output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|line| line.split(',').nth(1))
+                .any(|pid| pid.trim_matches('"') != own)
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
 fn app_running() -> bool {
     let own = std::process::id().to_string();
     std::process::Command::new("pgrep")

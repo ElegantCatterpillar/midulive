@@ -325,7 +325,7 @@ impl MainView {
         if !self.probing.swap(true, std::sync::atomic::Ordering::AcqRel) {
             let (engine, slot, probing) = (self.engine.clone(), self.device_probe.clone(), self.probing.clone());
             cx.background_spawn(async move {
-                objc2::rc::autoreleasepool(|_| {
+                crate::autoreleasepool(|| {
                     // Sigue al micro elegido cuando se enchufa y vuelve al predeterminado si se desenchufa.
                     engine.check_audio_devices();
                     *slot.lock() = Some((devices::list_microphones(), devices::default_microphone()));
@@ -1424,10 +1424,7 @@ impl MainView {
         if pages.is_empty() {
             return;
         }
-        let mut open = std::process::Command::new("/usr/bin/open");
-        // `-n`: con Helium ya abierto, `open` ignoraría los argumentos; Helium los pasa a su instancia.
-        open.args(["-n", "-a", "Helium", "--args", "--new-window"]).args(pages);
-        let opened = cx.background_spawn(async move { open.output() });
+        let opened = cx.background_spawn(async move { open_pages(pages) });
         cx.spawn_in(window, async move |this, cx| {
             let error = match opened.await {
                 Ok(out) if out.status.success() => return,
@@ -4240,4 +4237,27 @@ impl Devices {
             Self { shareable: devices::list_shareable(), cameras: Vec::new() }
         }
     }
+}
+
+/// Abre las páginas del directo en una ventana nueva de Helium.
+#[cfg(target_os = "macos")]
+fn open_pages(pages: Vec<String>) -> std::io::Result<std::process::Output> {
+    let mut open = std::process::Command::new("/usr/bin/open");
+    // `-n`: con Helium ya abierto, `open` ignoraría los argumentos; Helium los pasa a su instancia.
+    open.args(["-n", "-a", "Helium", "--args", "--new-window"]).args(pages);
+    open.output()
+}
+
+/// Abre las páginas del directo en el navegador predeterminado, una por una.
+#[cfg(windows)]
+fn open_pages(pages: Vec<String>) -> std::io::Result<std::process::Output> {
+    let mut last = None;
+    for page in pages {
+        let out = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", &page]).output()?;
+        if !out.status.success() {
+            return Ok(out);
+        }
+        last = Some(out);
+    }
+    last.ok_or_else(|| std::io::Error::other("no pages"))
 }
