@@ -13,6 +13,7 @@ pub mod fs;
 pub mod input;
 pub mod iokit;
 pub mod locale;
+pub mod media;
 pub mod mf;
 pub mod process;
 pub mod wasapi;

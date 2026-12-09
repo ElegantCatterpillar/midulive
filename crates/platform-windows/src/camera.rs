@@ -285,7 +285,13 @@ impl Camera {
 ///
 /// # Safety
 /// Every row `scan0 + y * pitch .. + row` must be readable.
-unsafe fn copy_rows(dst: &mut [u8], scan0: *const u8, pitch: isize, row: usize, rows: usize) {
+pub(crate) unsafe fn copy_rows(
+    dst: &mut [u8],
+    scan0: *const u8,
+    pitch: isize,
+    row: usize,
+    rows: usize,
+) {
     for (y, out) in dst.chunks_exact_mut(row).take(rows).enumerate() {
         // SAFETY: guaranteed by the caller.
         let src = unsafe { std::slice::from_raw_parts(scan0.offset(y as isize * pitch), row) };

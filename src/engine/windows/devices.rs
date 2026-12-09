@@ -252,31 +252,39 @@ fn run(
 }
 
 fn deliver(slot: &FrameSlot, frame: platform::capture::Frame<'_>) {
-    let Some(mut buf) = PixelBufferMut::new(
-        frame.width,
-        frame.height,
-        kCVPixelFormatType_32BGRA,
-        ColorMatrix::Bt709,
-    ) else {
-        return;
-    };
-    {
-        let Some(mut lock) = buf.lock() else { return };
-        let Some(plane) = lock.plane_mut(0) else {
-            return;
-        };
-        let row = frame.width as usize * 4;
-        for (y, dst) in plane
-            .data
-            .chunks_exact_mut(plane.stride)
+    let row = frame.width as usize * 4;
+    let image = bgra_image(frame.width, frame.height, |data, stride| {
+        for (y, dst) in data
+            .chunks_exact_mut(stride)
             .take(frame.height as usize)
             .enumerate()
         {
-            let src = &frame.data[y * frame.stride..y * frame.stride + row];
-            dst[..row].copy_from_slice(src);
+            dst[..row].copy_from_slice(&frame.data[y * frame.stride..y * frame.stride + row]);
+        }
+        true
+    });
+    if let Some(image) = image {
+        slot.schedule(Instant::now(), image);
+    }
+}
+
+/// A BGRA pixel buffer filled by `fill(data, stride)`; `None` if it can't be
+/// created or `fill` fails.
+pub(super) fn bgra_image(
+    width: u32,
+    height: u32,
+    fill: impl FnOnce(&mut [u8], usize) -> bool,
+) -> Option<platform::cv::PixelBuffer> {
+    let mut buf =
+        PixelBufferMut::new(width, height, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709)?;
+    {
+        let mut lock = buf.lock()?;
+        let plane = lock.plane_mut(0)?;
+        if !fill(plane.data, plane.stride) {
+            return None;
         }
     }
-    slot.schedule(Instant::now(), buf.into_shared());
+    Some(buf.into_shared())
 }
 
 /// Sleeps in short steps so a cancelled capture stops quickly.
