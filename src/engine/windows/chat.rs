@@ -18,7 +18,7 @@ pub(super) const CHAT_RADIUS: f32 = 0.55;
 /// Stands in the text for an emote with an image.
 const EMOTE: char = '\u{FFFC}';
 /// At the start of the text, leaves room for whatever goes in front.
-const LEAD: char = '\u{FFFB}';
+pub(super) const LEAD: char = '\u{FFFB}';
 
 /// Where the chat message is while it comes in or goes away.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -220,7 +220,7 @@ impl Card {
 }
 
 /// `image` whole and centered in `area`, without distorting it.
-fn contained(image: Image, area: Rect) -> (Image, Rect, f32) {
+pub(super) fn contained(image: Image, area: Rect) -> (Image, Rect, f32) {
     let (iw, ih) = (image.width.max(1) as f32, image.height.max(1) as f32);
     let scale = (area.w / iw).min(area.h / ih);
     let (w, h) = (iw * scale, ih * scale);

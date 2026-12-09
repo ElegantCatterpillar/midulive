@@ -3,10 +3,12 @@
 //! canvas at the target size and writes NV12 for the encoder or the preview.
 //! Image files are decoded with WIC off the render thread; text and countdowns
 //! are drawn with DirectWrite, like the chat highlight card (see `chat`).
-//! TODO(windows): chat feed and Twitch alerts; Direct3D 11 for speed.
+//! TODO(windows): Twitch alerts; Direct3D 11 for speed.
 
 #[path = "chat.rs"]
 mod chat;
+#[path = "chat_feed.rs"]
+mod chat_feed;
 
 use crate::config::{
     ChatHighlight, ChatMessage, ChatOverlayStyle, Countdown, CountdownFont, CountdownStyle,
@@ -165,6 +167,11 @@ pub struct Compositor {
     chat_settling: bool,
     /// Chat cards by source id: message, wrap width and drawn card.
     chats: HashMap<u64, ChatCard>,
+    /// "Chat" sources by id.
+    feeds: HashMap<u64, chat_feed::Feed>,
+    /// The chat messages the feeds were last given, and whether live.
+    feed_messages: Arc<Vec<ChatMessage>>,
+    feed_live: bool,
 }
 
 struct ChatCard {
@@ -192,6 +199,9 @@ impl Compositor {
             clock: Instant::now(),
             chat_settling: false,
             chats: HashMap::new(),
+            feeds: HashMap::new(),
+            feed_messages: Arc::default(),
+            feed_live: false,
         }
     }
 
@@ -207,11 +217,14 @@ impl Compositor {
     }
 
     pub fn release_unused_pools(&mut self, program: bool, preview: bool) {
-        if program {
+        if !program {
             self.out_pool = None;
         }
-        if preview {
+        if !preview {
             self.preview_pool = None;
+        }
+        if !program && !preview {
+            self.feeds.clear();
         }
     }
 
@@ -235,6 +248,7 @@ impl Compositor {
             .retain(|id, _| keep.get(id) == Some(&true));
         self.texts.retain(|id, _| keep.get(id) == Some(&true));
         self.chats.retain(|id, _| keep.get(id) == Some(&true));
+        self.feeds.retain(|id, _| keep.get(id) == Some(&true));
         self.sizes_changed |= self.native_sizes.len() != previous;
         // A new message comes in once the previous one has gone away; the same
         // message with new details (its picture arrived) just redraws.
@@ -287,6 +301,7 @@ impl Compositor {
         let mut layers = Vec::with_capacity(scene.sources.len());
         for (index, source) in scene.sources.iter().enumerate() {
             if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
+                self.feeds.remove(&source.id);
                 continue;
             }
             let content = match &source.kind {
@@ -333,7 +348,16 @@ impl Compositor {
                     self.push_chat(&mut layers, source, style);
                     continue;
                 }
-                // TODO(windows): chat feed and Twitch alerts.
+                SourceKind::ChatFeed(style) => {
+                    self.note_size(source.id, (source.w, source.h));
+                    let feed = self
+                        .feeds
+                        .entry(source.id)
+                        .or_insert_with(|| chat_feed::Feed::new(style));
+                    feed.draw(source, style, self.feed_live, &mut layers);
+                    continue;
+                }
+                // TODO(windows): Twitch alerts.
                 _ => None,
             };
             let Some(content) = content else { continue };
@@ -658,8 +682,18 @@ impl Compositor {
         self.chat_animating()
     }
 
-    pub fn update_feeds(&mut self, _messages: &Arc<Vec<ChatMessage>>, _live: bool) -> bool {
-        false
+    /// Gives the feeds the chat messages; returns whether to compose again.
+    pub fn update_feeds(&mut self, messages: &Arc<Vec<ChatMessage>>, live: bool) -> bool {
+        let changed = live != self.feed_live || !Arc::ptr_eq(messages, &self.feed_messages);
+        if changed {
+            self.feed_messages = messages.clone();
+            self.feed_live = live;
+        }
+        let mut render = false;
+        for feed in self.feeds.values_mut() {
+            render |= feed.update(messages, live, changed);
+        }
+        render
     }
 
     /// The rested state (fully in or fully out) is still to be composed.
@@ -1289,6 +1323,25 @@ mod tests {
         let mut comp = Compositor::new(MetalResources::prepare().unwrap());
         comp.set_canvas(w, h);
         comp
+    }
+
+    #[test]
+    fn unused_pools_go_and_used_ones_stay() {
+        let mut comp = compositor(64, 36);
+        let mut scene = Scene::new("Chat");
+        scene.sources.push(Source::new(
+            "Chat",
+            SourceKind::ChatFeed(Default::default()),
+            (64, 36),
+        ));
+        let layers = comp.compose_at(&scene, 0, |_| None);
+        assert!(comp.render(&layers, Target::Program).is_some());
+        assert!(comp.out_pool.is_some() && comp.feeds.len() == 1);
+        comp.release_unused_pools(true, false);
+        assert!(comp.out_pool.is_some(), "the program pool is in use");
+        assert_eq!(comp.feeds.len(), 1, "the program still shows the feed");
+        comp.release_unused_pools(false, false);
+        assert!(comp.out_pool.is_none() && comp.feeds.is_empty());
     }
 
     /// The two layers of the chat message: its shadow and the card.
