@@ -13,7 +13,9 @@ pub struct BrowserCapture {
 
 impl BrowserCapture {
     pub fn start(source: &BrowserSource, _slot: Arc<FrameSlot>, _active: Arc<AtomicBool>) -> Self {
-        log::warn!("Browser sources are not supported on Windows yet: {}", source.url);
+        // The URL is not logged: overlay URLs often carry an access token.
+        let _ = source;
+        log::warn!("Browser sources are not supported on Windows yet");
         Self { _private: () }
     }
 }
