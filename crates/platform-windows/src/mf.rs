@@ -1,0 +1,609 @@
+//! Media Foundation encoders: H.264 video and AAC audio, both as synchronous
+//! transforms (MFT) fed from CPU memory.
+
+use crate::cv::{PixelBuffer, Plane};
+use std::mem::ManuallyDrop;
+use std::sync::OnceLock;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Variant::VARIANT;
+use windows::core::{GUID, Interface};
+
+pub type Error = windows::core::Error;
+
+/// Starts Media Foundation once and keeps a multithreaded apartment alive for
+/// the whole process, so encoders can be called from any thread.
+fn startup() -> Result<(), Error> {
+    static STARTED: OnceLock<Result<(), Error>> = OnceLock::new();
+    STARTED
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("midulive-mta".into())
+                .spawn(move || {
+                    // SAFETY: COM and Media Foundation start on this thread and are
+                    // never shut down: the thread parks forever to keep the MTA alive.
+                    let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }
+                        .and_then(|()| unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) });
+                    let _ = tx.send(result);
+                    loop {
+                        std::thread::park();
+                    }
+                });
+            if spawned.is_err() {
+                return Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+            }
+            rx.recv()
+                .unwrap_or_else(|_| Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL)))
+        })
+        .clone()
+}
+
+/// First synchronous transform that converts `input` into `output`.
+fn find_transform(
+    category: GUID,
+    major: GUID,
+    input: GUID,
+    output: GUID,
+) -> Result<IMFTransform, Error> {
+    let input = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: major,
+        guidSubtype: input,
+    };
+    let output = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: major,
+        guidSubtype: output,
+    };
+    let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0u32;
+    let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+    // SAFETY: valid pointers; on success we own `count` activation objects.
+    unsafe {
+        MFTEnumEx(
+            category,
+            flags,
+            Some(&input),
+            Some(&output),
+            &mut list,
+            &mut count,
+        )
+    }?;
+    let mut result = Err(Error::from_hresult(MF_E_TOPO_CODEC_NOT_FOUND));
+    if !list.is_null() {
+        // SAFETY: MFTEnumEx returned an array of `count` entries.
+        let activates = unsafe { std::slice::from_raw_parts_mut(list, count as usize) };
+        for activate in activates.iter_mut().filter_map(Option::take) {
+            if result.is_err() {
+                // SAFETY: valid activation object.
+                result = unsafe { activate.ActivateObject::<IMFTransform>() };
+            }
+        }
+        // SAFETY: the array was allocated by MFTEnumEx; its entries were released above.
+        unsafe { CoTaskMemFree(Some(list as *const _)) };
+    }
+    result
+}
+
+fn pack(high: u32, low: u32) -> u64 {
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+/// One encoded unit taken from a transform.
+#[derive(Debug)]
+pub struct Encoded {
+    pub data: Vec<u8>,
+    /// Presentation time in 100 ns units.
+    pub time: i64,
+    pub keyframe: bool,
+}
+
+/// A synchronous transform with one input and one output stream.
+struct Transform {
+    mft: IMFTransform,
+    provides_samples: bool,
+    output_size: u32,
+}
+
+impl Transform {
+    fn new(mft: IMFTransform) -> Self {
+        let mut transform = Self {
+            mft,
+            provides_samples: false,
+            output_size: 0,
+        };
+        transform.refresh_output_info();
+        transform
+    }
+
+    fn refresh_output_info(&mut self) {
+        // SAFETY: valid transform.
+        if let Ok(info) = unsafe { self.mft.GetOutputStreamInfo(0) } {
+            let provides = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+            self.provides_samples = info.dwFlags & provides != 0;
+            self.output_size = info.cbSize.max(64 * 1024);
+        }
+    }
+
+    fn message(&self, message: MFT_MESSAGE_TYPE) -> Result<(), Error> {
+        // SAFETY: valid transform.
+        unsafe { self.mft.ProcessMessage(message, 0) }
+    }
+
+    fn start(&mut self) -> Result<(), Error> {
+        self.refresh_output_info();
+        self.message(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING)?;
+        self.message(MFT_MESSAGE_NOTIFY_START_OF_STREAM)
+    }
+
+    /// Feeds one sample, first draining output if the transform is full.
+    fn push(&mut self, sample: &IMFSample, out: &mut Vec<Encoded>) -> Result<(), Error> {
+        // SAFETY: valid transform and sample.
+        match unsafe { self.mft.ProcessInput(0, sample, 0) } {
+            Err(e) if e.code() == MF_E_NOTACCEPTING => {
+                self.pull(out)?;
+                // SAFETY: as above.
+                unsafe { self.mft.ProcessInput(0, sample, 0) }
+            }
+            other => other,
+        }
+    }
+
+    /// Takes every output the transform has ready.
+    fn pull(&mut self, out: &mut Vec<Encoded>) -> Result<(), Error> {
+        loop {
+            let sample = if self.provides_samples {
+                None
+            } else {
+                Some(memory_sample(self.output_size)?)
+            };
+            let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: ManuallyDrop::new(sample),
+                dwStatus: 0,
+                pEvents: ManuallyDrop::new(None),
+            }];
+            let mut status = 0u32;
+            // SAFETY: valid transform and one output buffer description.
+            let result = unsafe { self.mft.ProcessOutput(0, &mut buffers, &mut status) };
+            // SAFETY: each field is taken once, so the references are released once.
+            let sample = unsafe { ManuallyDrop::take(&mut buffers[0].pSample) };
+            drop(unsafe { ManuallyDrop::take(&mut buffers[0].pEvents) });
+            match result {
+                Ok(()) => {
+                    if let Some(sample) = sample {
+                        out.push(read_sample(&sample)?);
+                    }
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    // SAFETY: valid transform.
+                    let kind = unsafe { self.mft.GetOutputAvailableType(0, 0) }?;
+                    unsafe { self.mft.SetOutputType(0, &kind, 0) }?;
+                    self.refresh_output_info();
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Asks for everything the transform still holds.
+    fn drain(&mut self, out: &mut Vec<Encoded>) -> Result<(), Error> {
+        self.message(MFT_MESSAGE_NOTIFY_END_OF_STREAM)?;
+        self.message(MFT_MESSAGE_COMMAND_DRAIN)?;
+        self.pull(out)
+    }
+
+    fn flush(&self) {
+        let _ = self.message(MFT_MESSAGE_COMMAND_FLUSH);
+    }
+}
+
+fn memory_sample(size: u32) -> Result<IMFSample, Error> {
+    // SAFETY: plain object creation.
+    let buffer = unsafe { MFCreateMemoryBuffer(size) }?;
+    let sample = unsafe { MFCreateSample() }?;
+    unsafe { sample.AddBuffer(&buffer) }?;
+    Ok(sample)
+}
+
+/// Sample with `len` bytes written by `fill`.
+fn filled_sample(len: usize, fill: impl FnOnce(&mut [u8])) -> Result<IMFSample, Error> {
+    let size = u32::try_from(len)
+        .map_err(|_| Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG))?;
+    // SAFETY: plain object creation.
+    let buffer = unsafe { MFCreateMemoryBuffer(size) }?;
+    let mut data: *mut u8 = std::ptr::null_mut();
+    // SAFETY: the locked buffer holds at least `len` bytes until Unlock.
+    unsafe { buffer.Lock(&mut data, None, None) }?;
+    fill(unsafe { std::slice::from_raw_parts_mut(data, len) });
+    unsafe { buffer.Unlock() }?;
+    unsafe { buffer.SetCurrentLength(size) }?;
+    let sample = unsafe { MFCreateSample() }?;
+    unsafe { sample.AddBuffer(&buffer) }?;
+    Ok(sample)
+}
+
+fn read_sample(sample: &IMFSample) -> Result<Encoded, Error> {
+    // SAFETY: valid sample; the locked bytes are copied before Unlock.
+    let buffer = unsafe { sample.ConvertToContiguousBuffer() }?;
+    let mut data: *mut u8 = std::ptr::null_mut();
+    let mut len = 0u32;
+    unsafe { buffer.Lock(&mut data, None, Some(&mut len)) }?;
+    let bytes = if data.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec()
+    };
+    unsafe { buffer.Unlock() }?;
+    let time = unsafe { sample.GetSampleTime() }.unwrap_or(0);
+    let keyframe = unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
+    Ok(Encoded {
+        data: bytes,
+        time,
+        keyframe,
+    })
+}
+
+// ---------- H.264 ----------
+
+#[derive(Clone, Debug)]
+pub struct H264Settings {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_bps: u32,
+    /// Frames between keyframes.
+    pub gop: u32,
+    /// `eAVEncH264VProfile`: 66 baseline, 77 main, 100 high.
+    pub profile: u32,
+    pub cbr: bool,
+    /// Constant quality 0..=100; replaces the bitrate modes when set.
+    pub quality: Option<u32>,
+    pub low_latency: bool,
+}
+
+/// H.264 encoder fed with NV12 frames. Output is Annex B.
+pub struct H264Encoder {
+    transform: Transform,
+    codec: Option<ICodecAPI>,
+    width: u32,
+    height: u32,
+}
+
+impl H264Encoder {
+    pub fn new(s: &H264Settings) -> Result<Self, Error> {
+        startup()?;
+        let mft = find_transform(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            MFMediaType_Video,
+            MFVideoFormat_NV12,
+            MFVideoFormat_H264,
+        )?;
+        let codec = mft.cast::<ICodecAPI>().ok();
+        if let Some(codec) = &codec {
+            // Best effort: encoders support different subsets of these properties.
+            let mode = match (s.quality, s.cbr) {
+                (Some(_), _) => eAVEncCommonRateControlMode_Quality,
+                (None, true) => eAVEncCommonRateControlMode_CBR,
+                (None, false) => eAVEncCommonRateControlMode_PeakConstrainedVBR,
+            };
+            set(
+                codec,
+                CODECAPI_AVEncCommonRateControlMode,
+                VARIANT::from(mode.0 as u32),
+            );
+            match s.quality {
+                Some(q) => {
+                    set(
+                        codec,
+                        CODECAPI_AVEncCommonQuality,
+                        VARIANT::from(q.min(100)),
+                    );
+                }
+                None => {
+                    set(
+                        codec,
+                        CODECAPI_AVEncCommonMeanBitRate,
+                        VARIANT::from(s.bitrate_bps),
+                    );
+                    set(
+                        codec,
+                        CODECAPI_AVEncCommonMaxBitRate,
+                        VARIANT::from(s.bitrate_bps.saturating_mul(3) / 2),
+                    );
+                }
+            }
+            set(codec, CODECAPI_AVEncMPVGOPSize, VARIANT::from(s.gop.max(1)));
+            set(
+                codec,
+                CODECAPI_AVEncMPVDefaultBPictureCount,
+                VARIANT::from(0u32),
+            );
+            set(
+                codec,
+                CODECAPI_AVEncCommonLowLatency,
+                VARIANT::from(s.low_latency),
+            );
+        }
+        // SAFETY: media types are plain attribute stores.
+        unsafe {
+            let output = MFCreateMediaType()?;
+            output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            output.SetUINT32(&MF_MT_AVG_BITRATE, s.bitrate_bps)?;
+            output.SetUINT64(&MF_MT_FRAME_SIZE, pack(s.width, s.height))?;
+            output.SetUINT64(&MF_MT_FRAME_RATE, pack(s.fps.max(1), 1))?;
+            output.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
+            output.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            output.SetUINT32(&MF_MT_MPEG2_PROFILE, s.profile)?;
+            mft.SetOutputType(0, &output, 0)?;
+
+            let input = MFCreateMediaType()?;
+            input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            input.SetUINT64(&MF_MT_FRAME_SIZE, pack(s.width, s.height))?;
+            input.SetUINT64(&MF_MT_FRAME_RATE, pack(s.fps.max(1), 1))?;
+            input.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
+            input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            input.SetUINT32(&MF_MT_DEFAULT_STRIDE, s.width)?;
+            mft.SetInputType(0, &input, 0)?;
+        }
+        let mut transform = Transform::new(mft);
+        transform.start()?;
+        Ok(Self {
+            transform,
+            codec,
+            width: s.width,
+            height: s.height,
+        })
+    }
+
+    /// Changes the average bitrate on the fly. `false` if the encoder refuses.
+    pub fn set_bitrate(&self, bps: u32) -> bool {
+        self.codec.as_ref().is_some_and(|codec| {
+            set(codec, CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(bps))
+                && set(
+                    codec,
+                    CODECAPI_AVEncCommonMaxBitRate,
+                    VARIANT::from(bps.saturating_mul(3) / 2),
+                )
+        })
+    }
+
+    /// Encodes one NV12 frame (times in 100 ns units) and returns the output ready so far.
+    pub fn encode(
+        &mut self,
+        frame: &PixelBuffer,
+        time: i64,
+        duration: i64,
+        keyframe: bool,
+    ) -> Result<Vec<Encoded>, Error> {
+        if keyframe && let Some(codec) = &self.codec {
+            set(codec, CODECAPI_AVEncVideoForceKeyFrame, VARIANT::from(1u32));
+        }
+        let (w, h) = (self.width as usize, self.height as usize);
+        let lock = frame.lock_read().ok_or_else(invalid)?;
+        let (luma, chroma) = (
+            lock.plane(0).ok_or_else(invalid)?,
+            lock.plane(1).ok_or_else(invalid)?,
+        );
+        let sample = filled_sample(w * h + w * h.div_ceil(2), |dst| {
+            let (y_dst, uv_dst) = dst.split_at_mut(w * h);
+            scale_plane(y_dst, w, &luma, 1);
+            scale_plane(uv_dst, w.div_ceil(2), &chroma, 2);
+        })?;
+        // SAFETY: valid sample.
+        unsafe {
+            sample.SetSampleTime(time)?;
+            sample.SetSampleDuration(duration.max(1))?;
+        }
+        let mut out = Vec::new();
+        self.transform.push(&sample, &mut out)?;
+        self.transform.pull(&mut out)?;
+        Ok(out)
+    }
+
+    /// Everything the encoder still holds (end of stream).
+    pub fn finish(&mut self) -> Result<Vec<Encoded>, Error> {
+        let mut out = Vec::new();
+        self.transform.drain(&mut out)?;
+        Ok(out)
+    }
+
+    /// SPS/PPS in Annex B, when the encoder publishes them on its output type.
+    pub fn sequence_header(&self) -> Option<Vec<u8>> {
+        // SAFETY: valid transform; the blob is copied into our buffer.
+        unsafe {
+            let kind = self.transform.mft.GetOutputCurrentType(0).ok()?;
+            let size = kind.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER).ok()?;
+            let mut blob = vec![0u8; size as usize];
+            kind.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut blob, None)
+                .ok()?;
+            Some(blob)
+        }
+    }
+}
+
+/// Copies `src` into `dst` (`width` pixels of `bpp` bytes per row), with
+/// nearest sampling when the sizes differ.
+fn scale_plane(dst: &mut [u8], width: usize, src: &Plane, bpp: usize) {
+    let row_len = width * bpp;
+    if row_len == 0 || src.width == 0 || src.height == 0 {
+        return;
+    }
+    let height = dst.len() / row_len;
+    for (y, row) in dst.chunks_exact_mut(row_len).enumerate() {
+        let sy = (y * src.height / height.max(1)).min(src.height - 1);
+        let line = src.row(sy, src.width * bpp);
+        if src.width == width {
+            let n = row.len().min(line.len());
+            row[..n].copy_from_slice(&line[..n]);
+            continue;
+        }
+        for (x, px) in row.chunks_exact_mut(bpp).enumerate() {
+            let at = (x * src.width / width) * bpp;
+            if let Some(from) = line.get(at..at + bpp) {
+                px.copy_from_slice(from);
+            }
+        }
+    }
+}
+
+fn invalid() -> Error {
+    Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG)
+}
+
+fn set(codec: &ICodecAPI, api: GUID, value: VARIANT) -> bool {
+    // SAFETY: valid codec interface and variant.
+    let result = unsafe { codec.SetValue(&api, &value) };
+    if let Err(e) = &result {
+        log::debug!("Encoder property {api:?} not applied: {e}");
+    }
+    result.is_ok()
+}
+
+// ---------- AAC ----------
+
+/// AAC-LC encoder fed with interleaved float PCM. Output is raw AAC.
+pub struct AacTransform {
+    transform: Transform,
+    rate: u32,
+    channels: u32,
+    /// Frames fed so far; the input timestamps come from it.
+    frames: u64,
+}
+
+impl AacTransform {
+    /// `rate` must be 44100 or 48000. The bitrate is rounded to the nearest
+    /// one the encoder supports (96, 128, 160 or 192 kbps).
+    pub fn new(rate: u32, channels: u32, bitrate_bps: u32) -> Result<Self, Error> {
+        startup()?;
+        let mft = find_transform(
+            MFT_CATEGORY_AUDIO_ENCODER,
+            MFMediaType_Audio,
+            MFAudioFormat_PCM,
+            MFAudioFormat_AAC,
+        )?;
+        let bytes_per_second = [12_000u32, 16_000, 20_000, 24_000]
+            .into_iter()
+            .min_by_key(|b| (b * 8).abs_diff(bitrate_bps))
+            .unwrap_or(16_000);
+        // SAFETY: media types are plain attribute stores.
+        unsafe {
+            let input = MFCreateMediaType()?;
+            input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            input.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+            input.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            input.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
+            input.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels)?;
+            input.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, channels * 2)?;
+            input.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * channels * 2)?;
+            mft.SetInputType(0, &input, 0)?;
+
+            let output = MFCreateMediaType()?;
+            output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            output.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+            output.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            output.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
+            output.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels)?;
+            output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes_per_second)?;
+            output.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+            output.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)?;
+            mft.SetOutputType(0, &output, 0)?;
+        }
+        let mut transform = Transform::new(mft);
+        transform.start()?;
+        Ok(Self {
+            transform,
+            rate,
+            channels,
+            frames: 0,
+        })
+    }
+
+    fn time(&self, frames: u64) -> i64 {
+        (frames * 10_000_000 / u64::from(self.rate.max(1))) as i64
+    }
+
+    /// Encodes interleaved 16-bit PCM and returns the AAC packets ready so far.
+    pub fn encode(&mut self, pcm: &[i16]) -> Result<Vec<Encoded>, Error> {
+        let mut out = Vec::new();
+        if pcm.is_empty() {
+            return Ok(out);
+        }
+        let sample = filled_sample(pcm.len() * 2, |dst| {
+            for (d, s) in dst.as_chunks_mut::<2>().0.iter_mut().zip(pcm) {
+                *d = s.to_le_bytes();
+            }
+        })?;
+        let frames = (pcm.len() / self.channels.max(1) as usize) as u64;
+        let start = self.time(self.frames);
+        self.frames += frames;
+        // SAFETY: valid sample.
+        unsafe {
+            sample.SetSampleTime(start)?;
+            sample.SetSampleDuration(self.time(self.frames) - start)?;
+        }
+        self.transform.push(&sample, &mut out)?;
+        self.transform.pull(&mut out)?;
+        Ok(out)
+    }
+
+    /// Drops whatever the encoder holds.
+    pub fn flush(&mut self) {
+        self.transform.flush();
+        self.frames = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cv::{
+        ColorMatrix, PixelBufferMut, formats::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    };
+
+    fn settings() -> H264Settings {
+        H264Settings {
+            width: 320,
+            height: 180,
+            fps: 30,
+            bitrate_bps: 800_000,
+            gop: 30,
+            profile: 100,
+            cbr: true,
+            quality: None,
+            low_latency: true,
+        }
+    }
+
+    #[test]
+    fn h264_first_frame_is_an_annex_b_keyframe() {
+        let mut encoder = H264Encoder::new(&settings()).expect("H.264 encoder");
+        let frame = PixelBufferMut::new(
+            320,
+            180,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            ColorMatrix::Bt709,
+        )
+        .unwrap()
+        .into_shared();
+        let mut out = encoder.encode(&frame, 0, 333_333, true).unwrap();
+        out.extend(encoder.finish().unwrap());
+        let first = out.first().expect("at least one frame");
+        assert!(first.keyframe);
+        assert!(first.data.starts_with(&[0, 0, 0, 1]) || first.data.starts_with(&[0, 0, 1]));
+        assert_eq!(first.time, 0);
+    }
+
+    #[test]
+    fn aac_returns_packets_for_a_second_of_silence() {
+        let mut encoder = AacTransform::new(48_000, 2, 128_000).expect("AAC encoder");
+        let mut packets = 0;
+        for _ in 0..47 {
+            packets += encoder.encode(&[0i16; 2048]).unwrap().len();
+        }
+        assert!(packets >= 40, "{packets}");
+    }
+}
