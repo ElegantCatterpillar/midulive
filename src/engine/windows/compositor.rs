@@ -1,7 +1,8 @@
 //! Scene compositor on the CPU. It resolves the scene into layers (solid colors
 //! and live frames with crop, "contain" fit and opacity), blends them into an RGB
 //! canvas at the target size and writes NV12 for the encoder or the preview.
-//! TODO(windows): images, text, chat, masks, shadows; Direct3D 11 for speed.
+//! Image files are decoded with WIC off the render thread.
+//! TODO(windows): text, chat, masks, shadows; Direct3D 11 for speed.
 
 use crate::config::{
     ChatHighlight, ChatMessage, Countdown, Scene, SourceKind, TwitchAlert, contain,
@@ -12,8 +13,11 @@ use platform::cv::formats::{
     kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_OneComponent8,
 };
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::Instant;
 
 /// Frame of a source and, when its background is removed, the person mask.
@@ -22,10 +26,34 @@ pub struct SourceFrame {
     pub person: Option<PixelBuffer>,
 }
 
+/// Pixels with alpha: premultiplied BGRA, top-down, `width * 4` bytes per row.
+struct Raster {
+    width: usize,
+    height: usize,
+    data: Vec<u8>,
+}
+
 #[derive(Clone)]
 enum Content {
     Color(u32),
     Frame(PixelBuffer),
+    Raster(Arc<Raster>),
+}
+
+/// Image of a source, loaded once for the kind it was loaded for.
+struct CachedImage {
+    kind: SourceKind,
+    raster: Option<Arc<Raster>>,
+    /// Pending background load.
+    loading: Option<mpsc::Receiver<Option<Raster>>>,
+}
+
+/// Images by source id, shared by the compositors of both canvases.
+#[derive(Default)]
+struct ImageCache {
+    images: HashMap<u64, CachedImage>,
+    /// Grows each time a background load finishes.
+    loaded_seq: u64,
 }
 
 /// A resolved layer: content plus its rectangle in canvas coordinates.
@@ -86,6 +114,9 @@ pub struct Compositor {
     preview_pool: Option<BufferPool>,
     /// RGB scratch canvas, reused between renders.
     rgb: Vec<u8>,
+    cache: Rc<RefCell<ImageCache>>,
+    /// `loaded_seq` of the cache when this compositor last composed.
+    seen_loaded_seq: u64,
 }
 
 impl Compositor {
@@ -98,6 +129,8 @@ impl Compositor {
             out_pool: None,
             preview_pool: None,
             rgb: Vec::new(),
+            cache: Rc::default(),
+            seen_loaded_seq: 0,
         }
     }
 
@@ -123,13 +156,22 @@ impl Compositor {
 
     pub fn finish_transition(&self) {}
 
-    pub fn share_images(&mut self, _other: &Compositor) {}
+    pub fn share_images(&mut self, other: &Compositor) {
+        self.cache = other.cache.clone();
+    }
 
-    pub fn clear_images(&self) {}
+    /// Both canvases are idle; images load again when they wake up.
+    pub fn clear_images(&self) {
+        self.cache.borrow_mut().images.clear();
+    }
 
     pub fn retain_sources(&mut self, keep: &HashMap<u64, bool>, _chat: Option<Arc<ChatHighlight>>) {
         let previous = self.native_sizes.len();
         self.native_sizes.retain(|id, _| keep.contains_key(id));
+        self.cache
+            .borrow_mut()
+            .images
+            .retain(|id, _| keep.get(id) == Some(&true));
         self.sizes_changed |= self.native_sizes.len() != previous;
     }
 
@@ -164,7 +206,7 @@ impl Compositor {
             if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
                 continue;
             }
-            let frame = match &source.kind {
+            let content = match &source.kind {
                 SourceKind::Color { rgb } => {
                     self.note_size(source.id, (source.w, source.h));
                     layers.push(Layer {
@@ -182,12 +224,21 @@ impl Compositor {
                 | SourceKind::Window { .. }
                 | SourceKind::Camera { .. }
                 | SourceKind::Video { .. }
-                | SourceKind::Browser(_) => frame_for(index).map(|s| s.frame),
-                // TODO(windows): images, text, countdowns, chat and alerts.
+                | SourceKind::Browser(_) => frame_for(index).map(|s| Content::Frame(s.frame)),
+                SourceKind::Image { path } => {
+                    let image = self.file_image(source.id, &source.kind, path);
+                    self.seen_loaded_seq = self.cache.borrow().loaded_seq;
+                    image.map(Content::Raster)
+                }
+                // TODO(windows): text, countdowns, chat and alerts.
                 _ => None,
             };
-            let Some(frame) = frame else { continue };
-            let (iw, ih) = (frame.width() as f32, frame.height() as f32);
+            let Some(content) = content else { continue };
+            let (iw, ih) = match &content {
+                Content::Frame(frame) => (frame.width() as f32, frame.height() as f32),
+                Content::Raster(raster) => (raster.width as f32, raster.height as f32),
+                Content::Color(_) => continue,
+            };
             if iw < 1.0 || ih < 1.0 {
                 continue;
             }
@@ -195,7 +246,7 @@ impl Compositor {
             self.note_size(source.id, (iw, ih));
             let ((x, y, w, h), _) = contain(source.rect(), source.crop.visible((iw, ih)));
             layers.push(Layer {
-                content: Content::Frame(frame),
+                content,
                 x,
                 y,
                 w,
@@ -207,12 +258,64 @@ impl Compositor {
         layers
     }
 
-    pub fn waiting_for_images(&self) -> bool {
-        false
+    /// The image of a file source: loaded in the background the first time,
+    /// `None` while it loads or if the file cannot be read.
+    fn file_image(&mut self, id: u64, kind: &SourceKind, path: &str) -> Option<Arc<Raster>> {
+        let mut cache = self.cache.borrow_mut();
+        let cache = &mut *cache;
+        if let Some(entry) = cache.images.get_mut(&id).filter(|e| e.kind == *kind) {
+            if let Some(loading) = &entry.loading {
+                match loading.try_recv() {
+                    Ok(raster) => entry.raster = raster.map(Arc::new),
+                    Err(mpsc::TryRecvError::Empty) => return None,
+                    // The loader died: like a file that cannot be read.
+                    Err(mpsc::TryRecvError::Disconnected) => {}
+                }
+                entry.loading = None;
+                cache.loaded_seq += 1;
+            }
+            return entry.raster.clone();
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let owned = path.to_owned();
+        let spawned = std::thread::Builder::new()
+            .name("midulive-image".into())
+            .spawn(move || {
+                let raster = match platform::wic::load(&owned) {
+                    Ok(image) => Some(Raster {
+                        width: image.width as usize,
+                        height: image.height as usize,
+                        data: image.data,
+                    }),
+                    Err(e) => {
+                        log::warn!("Could not load an image source: {e}");
+                        None
+                    }
+                };
+                let _ = tx.send(raster);
+            });
+        cache.images.insert(
+            id,
+            CachedImage {
+                kind: kind.clone(),
+                raster: None,
+                loading: spawned.is_ok().then_some(rx),
+            },
+        );
+        None
     }
 
+    pub fn waiting_for_images(&self) -> bool {
+        self.cache
+            .borrow()
+            .images
+            .values()
+            .any(|e| e.loading.is_some())
+    }
+
+    /// Did an image arrive in the background that this canvas has not composed yet?
     pub fn has_fresh_images(&self) -> bool {
-        false
+        self.cache.borrow().loaded_seq != self.seen_loaded_seq
     }
 
     pub fn set_clock(&mut self, _tick: Instant) {}
@@ -369,9 +472,12 @@ impl Compositor {
     }
 }
 
-/// Pixel size of an image on disk. TODO(windows): WIC.
-pub fn image_size(_path: &str) -> Option<(f32, f32)> {
-    None
+/// Pixel size of an image on disk.
+pub fn image_size(path: &str) -> Option<(f32, f32)> {
+    if path.is_empty() || !std::path::Path::new(path).is_file() {
+        return None;
+    }
+    platform::wic::size(path).map(|(w, h)| (w as f32, h as f32))
 }
 
 /// Box size of a countdown. TODO(windows): DirectWrite text measuring.
@@ -548,11 +654,6 @@ fn draw(
                 };
                 let (iw, ih) = (frame.width(), frame.height());
                 let [u0, v0, u1, v1] = layer.region;
-                // Nearest source pixel for each destination column and row.
-                let pick = |d: usize, start: f32, len: f32, a: f32, b: f32, size: usize| {
-                    let t = ((d as f32 + 0.5 - start) / len.max(1e-3)).clamp(0.0, 1.0);
-                    (((a + t * (b - a)) * size as f32) as usize).min(size - 1)
-                };
                 let cols: Vec<usize> = (x0..x1).map(|x| pick(x, lx, lw, u0, u1, iw)).collect();
                 for y in y0..y1 {
                     let src_y = pick(y, ly, lh, v0, v1, ih);
@@ -562,8 +663,37 @@ fn draw(
                     }
                 }
             }
+            Content::Raster(raster) => {
+                let (iw, ih) = (raster.width, raster.height);
+                if iw == 0 || ih == 0 {
+                    continue;
+                }
+                let [u0, v0, u1, v1] = layer.region;
+                let cols: Vec<usize> = (x0..x1).map(|x| pick(x, lx, lw, u0, u1, iw)).collect();
+                for y in y0..y1 {
+                    let src_row = &raster.data[pick(y, ly, lh, v0, v1, ih) * iw * 4..][..iw * 4];
+                    let row = &mut rgb[(y * tw + x0) * 3..(y * tw + x1) * 3];
+                    for (p, &src_x) in row.as_chunks_mut::<3>().0.iter_mut().zip(&cols) {
+                        let [b, g, r, a] = src_row[src_x * 4..][..4] else {
+                            continue;
+                        };
+                        // Premultiplied "over": dst = src * k + dst * (1 - a * k).
+                        let keep = 255 * 256 - a as u32 * alpha;
+                        for (d, s) in p.iter_mut().zip([r, g, b]) {
+                            *d = ((s as u32 * alpha + *d as u32 * keep / 255) >> 8).min(255) as u8;
+                        }
+                    }
+                }
+            }
         }
     }
+}
+
+/// Nearest source pixel for destination pixel `d` of a layer spanning
+/// `start..start + len`, whose visible part is `a..b` of `size` pixels.
+fn pick(d: usize, start: f32, len: f32, a: f32, b: f32, size: usize) -> usize {
+    let t = ((d as f32 + 0.5 - start) / len.max(1e-3)).clamp(0.0, 1.0);
+    (((a + t * (b - a)) * size as f32) as usize).min(size - 1)
 }
 
 /// RGB -> (Y, Cb, Cr) in 0..=255 for the given matrix and range.
@@ -746,6 +876,120 @@ mod tests {
         let pixels = to_bgra(&preview).unwrap();
         let [b, g, r] = [pixels[0], pixels[1], pixels[2]];
         assert!(r > 240 && g < 20 && b < 20, "expected red, got {r} {g} {b}");
+    }
+
+    /// A 24-bit BMP of one color.
+    fn bmp(w: u32, h: u32, [r, g, b]: [u8; 3]) -> Vec<u8> {
+        let stride = (w * 3).div_ceil(4) * 4;
+        let size = 54 + stride * h;
+        let mut out = b"BM".to_vec();
+        for v in [size, 0, 54, 40] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&(w as i32).to_le_bytes());
+        out.extend_from_slice(&(h as i32).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&24u16.to_le_bytes());
+        out.extend_from_slice(&[0; 24]);
+        for _ in 0..h {
+            let mut row: Vec<u8> = (0..w).flat_map(|_| [b, g, r]).collect();
+            row.resize(stride as usize, 0);
+            out.extend_from_slice(&row);
+        }
+        out
+    }
+
+    #[test]
+    fn image_source_loads_in_the_background_and_is_contained() {
+        let path = std::env::temp_dir().join(format!("midulive-comp-{}.bmp", std::process::id()));
+        std::fs::write(&path, bmp(4, 4, [255, 255, 255])).unwrap();
+        let path_str = path.to_str().unwrap().to_owned();
+        assert_eq!(image_size(&path_str), Some((4.0, 4.0)));
+        let mut comp = compositor(64, 32);
+        let mut scene = Scene::new("s");
+        let mut source = Source::new(
+            "logo",
+            SourceKind::Image {
+                path: path_str.clone(),
+            },
+            (64, 32),
+        );
+        source.set_rect((0.0, 0.0, 64.0, 32.0));
+        scene.sources.push(source);
+        let id = scene.sources[0].id;
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let layers = loop {
+            let layers = comp.compose_at(&scene, 0, |_| None);
+            if !layers.is_empty() || Instant::now() > deadline {
+                break layers;
+            }
+            assert!(comp.waiting_for_images());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(layers.len(), 1);
+        assert!(!comp.waiting_for_images());
+        assert!(!comp.has_fresh_images());
+        assert_eq!(comp.native_sizes.get(&id), Some(&(4.0, 4.0)));
+        let out = comp.render(&layers, Target::Program).unwrap();
+        assert_eq!(luma_at(&out, 32, 16), 235);
+        assert_eq!(luma_at(&out, 2, 16), 16);
+    }
+
+    #[test]
+    fn missing_image_draws_nothing() {
+        assert_eq!(image_size("Z:\\midulive\\missing.png"), None);
+        let mut comp = compositor(16, 16);
+        let mut scene = Scene::new("s");
+        scene.sources.push(Source::new(
+            "gone",
+            SourceKind::Image {
+                path: "Z:\\midulive\\missing.png".into(),
+            },
+            (16, 16),
+        ));
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while {
+            assert!(comp.compose_at(&scene, 0, |_| None).is_empty());
+            comp.waiting_for_images()
+        } {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn raster_blends_with_premultiplied_alpha() {
+        let mut comp = compositor(16, 16);
+        // White at half alpha, premultiplied, over black.
+        let layer = Layer {
+            content: Content::Raster(Arc::new(Raster {
+                width: 1,
+                height: 1,
+                data: vec![128, 128, 128, 128],
+            })),
+            x: 0.0,
+            y: 0.0,
+            w: 16.0,
+            h: 16.0,
+            opacity: 1.0,
+            region: FULL_REGION,
+        };
+        let out = comp.render(&[layer.clone()], Target::Program).unwrap();
+        let y = luma_at(&out, 8, 8);
+        assert!((120..=130).contains(&y), "half-alpha luma was {y}");
+        // A transparent pixel leaves the background untouched.
+        let clear = Layer {
+            content: Content::Raster(Arc::new(Raster {
+                width: 1,
+                height: 1,
+                data: vec![0, 0, 0, 0],
+            })),
+            ..layer
+        };
+        let white = comp.full_layer(bgra(16, 16, 255, 255, 255), 1.0);
+        let out = comp.render(&[white, clear], Target::Program).unwrap();
+        assert_eq!(luma_at(&out, 8, 8), 235);
     }
 
     #[test]
