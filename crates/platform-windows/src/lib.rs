@@ -4,7 +4,9 @@
 //! code calls `platform::process::…` on both systems. Everything `unsafe` lives
 //! in this crate.
 
+pub mod aac;
 pub mod cg;
+pub mod cv;
 pub mod fs;
 pub mod input;
 pub mod iokit;

@@ -77,3 +77,15 @@ pub fn sysctl_u64(name: &str) -> Option<u64> {
         _ => None,
     }
 }
+
+/// Keeps the system (and, if asked, the display) awake while it lives.
+/// TODO(windows): PowerCreateRequest / PowerSetRequest. For now it only records the request.
+pub struct Activity {
+    _keep_display: bool,
+}
+
+impl Activity {
+    pub fn begin(keep_display: bool, _reason: &str) -> Self {
+        Self { _keep_display: keep_display }
+    }
+}

@@ -2474,7 +2474,11 @@ impl Render for PreviewView {
                             move |_, rects, window, cx| {
                                 for (canvas, rect) in &rects {
                                     if let Some((_, frame)) = frames.iter().find(|(c, _)| c == canvas) {
+                                        #[cfg(target_os = "macos")]
                                         window.paint_surface(*rect, frame.0.clone());
+                                        // TODO(windows): paint the NV12 frame as a GPUI image.
+                                        #[cfg(windows)]
+                                        let _ = (rect, frame);
                                     }
                                 }
                                 if rects.len() > 1 {

@@ -1126,6 +1126,7 @@ mod tests {
     /// Con VideoToolbox de verdad: dos sesiones con perfiles distintos (otro
     /// SPS) en el mismo MP4. `MIDULIVE_MP4_OUT` guarda el archivo para
     /// decodificarlo (p. ej. `ffmpeg -v error -i ARCHIVO -f null -`).
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "VideoToolbox; deja el MP4 en MIDULIVE_MP4_OUT"]
     fn codec_change_mid_recording_with_real_encoders() {

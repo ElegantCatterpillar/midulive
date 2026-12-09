@@ -4,6 +4,9 @@
 //! Midulive: alternativa nativa a OBS para macOS. Todo el código `unsafe` (FFI con
 //! los frameworks del sistema) vive en `crates/platform`, tras APIs seguras.
 #![forbid(unsafe_code)]
+// TODO(windows): remove once the Windows engine stubs are real; until then
+// much of the shared engine has no caller on Windows.
+#![cfg_attr(windows, allow(dead_code))]
 
 // The Windows backend exposes the same `platform::…` API as the macOS crate.
 #[cfg(windows)]
