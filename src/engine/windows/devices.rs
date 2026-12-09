@@ -1,7 +1,6 @@
 //! Screens, windows, cameras and microphones. Screens and windows come from
-//! Windows.Graphics.Capture; microphones and system audio from WASAPI. Cameras
-//! are not available yet.
-//! TODO(windows): Media Foundation for cameras.
+//! Windows.Graphics.Capture; microphones and system audio from WASAPI; cameras
+//! from the Media Foundation source reader.
 
 use crate::config::VideoSettings;
 use crate::engine::audio::AudioInput;
@@ -88,7 +87,13 @@ pub fn main_display_id() -> u32 {
 }
 
 pub fn list_cameras() -> Vec<DeviceInfo> {
-    Vec::new()
+    platform::camera::cameras()
+        .into_iter()
+        .map(|d| DeviceInfo {
+            id: d.id,
+            name: d.name,
+        })
+        .collect()
 }
 
 fn device_info(device: wasapi::Device) -> DeviceInfo {
@@ -363,18 +368,26 @@ pub struct AvCapture {
 impl AvCapture {
     pub fn camera(
         device_id: &str,
-        _slot: Arc<FrameSlot>,
-        _canvas: (u32, u32),
-        _active: Arc<AtomicBool>,
+        slot: Arc<FrameSlot>,
+        canvas: (u32, u32),
+        active: Arc<AtomicBool>,
     ) -> Self {
-        log::warn!("Cameras are not supported on Windows yet: {device_id}");
-        Self {
+        let capture = Self {
             video: true,
-            wanted: Some(device_id.to_string()),
+            wanted: Some(device_id.to_string()).filter(|s| !s.is_empty()),
             epoch: Instant::now(),
             state: Arc::default(),
             cancelled: Arc::default(),
+        };
+        let wanted = capture.wanted.clone();
+        let cancelled = capture.cancelled.clone();
+        let spawned = std::thread::Builder::new()
+            .name("midulive-camera".into())
+            .spawn(move || run_camera(wanted, canvas.1, slot, active, cancelled));
+        if let Err(e) = spawned {
+            log::error!("Could not start the camera thread: {e}");
         }
+        capture
     }
 
     /// Opens `device_id`, or the default microphone when it is missing, on
@@ -445,6 +458,60 @@ impl AvCapture {
 impl Drop for AvCapture {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Shows `wanted` (or the first camera) until cancelled, reopening it when it
+/// goes away. Without a consumer it delivers one frame a second.
+fn run_camera(
+    wanted: Option<String>,
+    canvas_height: u32,
+    slot: Arc<FrameSlot>,
+    active: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+) {
+    let mut warned = false;
+    while !cancelled.load(Ordering::Relaxed) {
+        let id = wanted
+            .clone()
+            .or_else(|| platform::camera::cameras().into_iter().next().map(|d| d.id));
+        let opened = id
+            .ok_or_else(|| "no camera connected".to_string())
+            .and_then(|id| {
+                platform::camera::Camera::open(&id, canvas_height).map_err(|e| e.to_string())
+            });
+        let mut camera = match opened {
+            Ok(camera) => {
+                warned = false;
+                camera
+            }
+            Err(e) => {
+                if !warned {
+                    log::warn!("Camera could not start, retrying: {e}");
+                    warned = true;
+                }
+                sleep_unless(&cancelled, RETRY_INTERVAL);
+                continue;
+            }
+        };
+        let mut last = None::<Instant>;
+        while !cancelled.load(Ordering::Relaxed) {
+            let busy = active.load(Ordering::Relaxed);
+            let due = busy || last.is_none_or(|t| t.elapsed() >= IDLE_INTERVAL);
+            let read = camera.read(|frame| {
+                if due {
+                    deliver(&slot, frame);
+                }
+            });
+            match read {
+                Ok(true) if due => last = Some(Instant::now()),
+                Ok(_) => {}
+                Err(e) => {
+                    log::warn!("Camera failed, reopening: {e}");
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -534,6 +601,28 @@ mod tests {
             (frame.width() as u32, frame.height() as u32),
             (main.width, main.height)
         );
+    }
+
+    #[test]
+    fn camera_delivers_frames_to_the_slot() {
+        let Some(first) = list_cameras().into_iter().next() else {
+            return; // No camera on this machine.
+        };
+        let slot = Arc::new(FrameSlot::default());
+        let active = Arc::new(AtomicBool::new(true));
+        // An empty id means the first camera, like on macOS.
+        let capture = AvCapture::camera("", slot.clone(), (1280, 720), active);
+        assert!(capture.is_camera());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut frame = None;
+        while frame.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            slot.present_through(Instant::now());
+            frame = slot.get();
+        }
+        drop(capture);
+        let frame = frame.unwrap_or_else(|| panic!("a frame from {} within 5 s", first.name));
+        assert!(frame.width() > 0 && frame.height() <= 720 * 2);
     }
 
     #[test]

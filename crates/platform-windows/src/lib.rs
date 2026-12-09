@@ -5,6 +5,7 @@
 //! in this crate.
 
 pub mod aac;
+pub mod camera;
 pub mod capture;
 pub mod cg;
 pub mod cv;
