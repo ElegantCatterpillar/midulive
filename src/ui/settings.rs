@@ -729,10 +729,17 @@ impl SettingsView {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(tr(
-                        "Las claves se guardan sólo en este Mac (archivo con permisos 600).",
-                        "Keys are stored only on this Mac (file with 600 permissions).",
-                    )),
+                    .child(if cfg!(windows) {
+                        tr(
+                            "Las claves se guardan sólo en este equipo, dentro de tu perfil de usuario.",
+                            "Keys are stored only on this PC, inside your user profile.",
+                        )
+                    } else {
+                        tr(
+                            "Las claves se guardan sólo en este Mac (archivo con permisos 600).",
+                            "Keys are stored only on this Mac (file with 600 permissions).",
+                        )
+                    }),
             )
     }
 
@@ -1011,10 +1018,17 @@ impl SettingsView {
             ))
             .child(field(
                 tr("Audio del sistema", "System audio"),
-                Some(tr(
-                    "Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de Midulive se excluye.",
-                    "Captures what plays on the Mac (needs the screen recording permission). Midulive's own audio is left out.",
-                )),
+                Some(if cfg!(windows) {
+                    tr(
+                        "Captura lo que suena en el equipo. El audio de Midulive se excluye.",
+                        "Captures what plays on this PC. Midulive's own audio is left out.",
+                    )
+                } else {
+                    tr(
+                        "Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de Midulive se excluye.",
+                        "Captures what plays on the Mac (needs the screen recording permission). Midulive's own audio is left out.",
+                    )
+                }),
                 Switch::new("system-enabled").checked(audio.system_enabled).on_change(on(main, |m, on: &bool, _, cx| {
                     m.config.audio.system_enabled = *on;
                     m.audio_changed(cx);

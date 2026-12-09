@@ -3617,10 +3617,17 @@ impl Dock {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .truncate()
-                    .child(tr(
-                        "Todo lo que suena en el Mac (excepto Midulive)",
-                        "Everything playing on the Mac (except Midulive)",
-                    ))
+                    .child(if cfg!(windows) {
+                        tr(
+                            "Todo lo que suena en el equipo (excepto Midulive)",
+                            "Everything playing on this PC (except Midulive)",
+                        )
+                    } else {
+                        tr(
+                            "Todo lo que suena en el Mac (excepto Midulive)",
+                            "Everything playing on the Mac (except Midulive)",
+                        )
+                    })
                     .into_any_element(),
                 audio.system_enabled,
                 audio.system_muted,
