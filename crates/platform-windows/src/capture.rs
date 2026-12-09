@@ -270,9 +270,13 @@ pub struct Session {
     closed: Arc<AtomicBool>,
 }
 
-/// Keeps the HRESULT next to its message: many capture failures share a text.
+/// Many capture failures share a message, so the HRESULT goes to the log.
 fn err(e: windows::core::Error) -> String {
-    format!("{} (0x{:08X})", e.message(), e.code().0 as u32)
+    log::debug!(
+        "Capture call failed with HRESULT 0x{:08X}",
+        e.code().0 as u32
+    );
+    e.message().to_string()
 }
 
 impl Session {

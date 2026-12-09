@@ -503,7 +503,7 @@ fn run_camera(
         let list = platform::camera::cameras();
         let device = pick_camera(&list, wanted.as_deref(), name.as_deref());
         let opened = device
-            .ok_or_else(|| "camera not connected".to_string())
+            .ok_or_else(|| "no camera connected".to_string())
             .and_then(|device| {
                 platform::camera::Camera::open(&device.id, canvas_height)
                     .map(|camera| (camera, device))
