@@ -3951,6 +3951,7 @@ dependencies = [
  "getrandom 0.3.4",
  "gpui-kit",
  "gpui-pre",
+ "image",
  "log",
  "midulive-platform",
  "midulive-platform-windows",

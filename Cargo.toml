@@ -41,6 +41,7 @@ rustix = { version = "1", features = ["event", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
 platform_windows = { package = "midulive-platform-windows", path = "crates/platform-windows" }
+image = { version = "0.25", default-features = false }
 
 [workspace]
 members = ["crates/platform", "crates/platform-windows"]

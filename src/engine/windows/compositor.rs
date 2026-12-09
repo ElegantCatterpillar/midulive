@@ -1,13 +1,16 @@
-//! Scene compositor. Not available on Windows yet: it resolves no layers and
-//! renders solid black frames of the right size and format, so the preview,
-//! the encoder and the recorder all receive valid buffers.
-//! TODO(windows): Direct3D 11 compositor over shared NV12 textures.
+//! Scene compositor on the CPU. It resolves the scene into layers (solid colors
+//! and live frames with crop, "contain" fit and opacity), blends them into an RGB
+//! canvas at the target size and writes NV12 for the encoder or the preview.
+//! TODO(windows): images, text, chat, masks, shadows; Direct3D 11 for speed.
 
-use crate::config::{ChatHighlight, ChatMessage, Countdown, Scene, TwitchAlert};
+use crate::config::{
+    ChatHighlight, ChatMessage, Countdown, Scene, SourceKind, TwitchAlert, contain,
+};
 use crate::engine::gpu::Renderer;
 use crate::engine::sys::{BufferPool, ColorMatrix, PixelBuffer};
 use platform::cv::formats::{
-    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_OneComponent8,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,12 +22,26 @@ pub struct SourceFrame {
     pub person: Option<PixelBuffer>,
 }
 
+#[derive(Clone)]
+enum Content {
+    Color(u32),
+    Frame(PixelBuffer),
+}
+
 /// A resolved layer: content plus its rectangle in canvas coordinates.
 #[derive(Clone)]
 pub struct Layer {
-    frame: PixelBuffer,
+    content: Content,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
     opacity: f32,
+    /// Visible part of the frame, normalized (u0, v0, u1, v1).
+    region: [f32; 4],
 }
+
+const FULL_REGION: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 /// Where a frame is rendered: the program output (full canvas, for the
 /// encoder) or the preview (exact on-screen size).
@@ -64,19 +81,11 @@ pub struct Compositor {
     /// Where the chat sits on the canvas, normalized.
     pub chat_rect: Option<(f32, f32, f32, f32)>,
     canvas: (u32, u32),
+    sizes_changed: bool,
     out_pool: Option<BufferPool>,
     preview_pool: Option<BufferPool>,
-}
-
-/// Fills an NV12 frame with black: luma at `black`, chroma at the midpoint.
-fn fill_black(pool: &BufferPool, black: u8) -> Option<PixelBuffer> {
-    let mut frame = pool.next_mut()?;
-    {
-        let mut lock = frame.lock()?;
-        lock.plane_mut(0)?.data.fill(black);
-        lock.plane_mut(1)?.data.fill(128);
-    }
-    Some(frame.into_shared())
+    /// RGB scratch canvas, reused between renders.
+    rgb: Vec<u8>,
 }
 
 impl Compositor {
@@ -85,8 +94,10 @@ impl Compositor {
             native_sizes: HashMap::new(),
             chat_rect: None,
             canvas: (1920, 1080),
+            sizes_changed: false,
             out_pool: None,
             preview_pool: None,
+            rgb: Vec::new(),
         }
     }
 
@@ -116,7 +127,11 @@ impl Compositor {
 
     pub fn clear_images(&self) {}
 
-    pub fn retain_sources(&mut self, _keep: &HashMap<u64, bool>, _chat: Option<Arc<ChatHighlight>>) {}
+    pub fn retain_sources(&mut self, keep: &HashMap<u64, bool>, _chat: Option<Arc<ChatHighlight>>) {
+        let previous = self.native_sizes.len();
+        self.native_sizes.retain(|id, _| keep.contains_key(id));
+        self.sizes_changed |= self.native_sizes.len() != previous;
+    }
 
     pub fn set_twitch_alert(&mut self, _alert: Option<Arc<TwitchAlert>>) {}
 
@@ -128,17 +143,68 @@ impl Compositor {
         false
     }
 
-    pub fn take_sizes_changed(&mut self) -> bool {
-        false
+    fn note_size(&mut self, id: u64, size: (f32, f32)) {
+        self.sizes_changed |= self.native_sizes.insert(id, size) != Some(size);
     }
 
+    pub fn take_sizes_changed(&mut self) -> bool {
+        std::mem::take(&mut self.sizes_changed)
+    }
+
+    /// Resolves the scene into layers (does not render yet).
     pub fn compose_at(
         &mut self,
-        _scene: &Scene,
+        scene: &Scene,
         _now_ms: u64,
-        _frame_for: impl FnMut(usize) -> Option<SourceFrame>,
+        mut frame_for: impl FnMut(usize) -> Option<SourceFrame>,
     ) -> Vec<Layer> {
-        Vec::new()
+        self.chat_rect = None;
+        let mut layers = Vec::with_capacity(scene.sources.len());
+        for (index, source) in scene.sources.iter().enumerate() {
+            if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
+                continue;
+            }
+            let frame = match &source.kind {
+                SourceKind::Color { rgb } => {
+                    self.note_size(source.id, (source.w, source.h));
+                    layers.push(Layer {
+                        content: Content::Color(*rgb),
+                        x: source.x,
+                        y: source.y,
+                        w: source.w,
+                        h: source.h,
+                        opacity: source.opacity,
+                        region: FULL_REGION,
+                    });
+                    continue;
+                }
+                SourceKind::Display { .. }
+                | SourceKind::Window { .. }
+                | SourceKind::Camera { .. }
+                | SourceKind::Video { .. }
+                | SourceKind::Browser(_) => frame_for(index).map(|s| s.frame),
+                // TODO(windows): images, text, countdowns, chat and alerts.
+                _ => None,
+            };
+            let Some(frame) = frame else { continue };
+            let (iw, ih) = (frame.width() as f32, frame.height() as f32);
+            if iw < 1.0 || ih < 1.0 {
+                continue;
+            }
+            // The uncropped size is the reference for the crop.
+            self.note_size(source.id, (iw, ih));
+            let ((x, y, w, h), _) = contain(source.rect(), source.crop.visible((iw, ih)));
+            layers.push(Layer {
+                content: Content::Frame(frame),
+                x,
+                y,
+                w,
+                h,
+                opacity: source.opacity,
+                region: source.crop.uv((iw, ih)),
+            });
+        }
+        layers
     }
 
     pub fn waiting_for_images(&self) -> bool {
@@ -163,25 +229,79 @@ impl Compositor {
         false
     }
 
-    pub fn render(&mut self, _layers: &[Layer], target: Target) -> Option<PixelBuffer> {
-        match target {
+    pub fn render(&mut self, layers: &[Layer], target: Target) -> Option<PixelBuffer> {
+        self.render_mix(layers, None, 1.0, target)
+    }
+
+    /// Renders `first`, then `second` on top at `opacity`. Without `second`,
+    /// `first` fades to black at `opacity`.
+    fn render_mix(
+        &mut self,
+        first: &[Layer],
+        second: Option<&[Layer]>,
+        opacity: f32,
+        target: Target,
+    ) -> Option<PixelBuffer> {
+        let (w, h, format, matrix) = match target {
             Target::Program => {
                 let (w, h) = self.canvas;
-                if self.out_pool.as_ref().is_none_or(|p| (p.width, p.height) != (w, h)) {
-                    self.out_pool =
-                        BufferPool::new(w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, ColorMatrix::Bt709);
-                }
-                fill_black(self.out_pool.as_ref()?, 16)
+                (
+                    w,
+                    h,
+                    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                    ColorMatrix::Bt709,
+                )
             }
-            Target::Preview(pw, ph) => {
-                let (pw, ph) = (pw.max(16) & !1, ph.max(16) & !1);
-                if self.preview_pool.as_ref().is_none_or(|p| (p.width, p.height) != (pw, ph)) {
-                    self.preview_pool =
-                        BufferPool::new(pw, ph, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, ColorMatrix::Bt601);
-                }
-                fill_black(self.preview_pool.as_ref()?, 0)
-            }
+            Target::Preview(pw, ph) => (
+                pw.max(16) & !1,
+                ph.max(16) & !1,
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                ColorMatrix::Bt601,
+            ),
+        };
+        let pool = match target {
+            Target::Program => &mut self.out_pool,
+            Target::Preview(..) => &mut self.preview_pool,
+        };
+        if pool.as_ref().is_none_or(|p| (p.width, p.height) != (w, h)) {
+            *pool = BufferPool::new(w, h, format, matrix);
         }
+        let mut out = pool.as_ref()?.next_mut()?;
+        let (tw, th) = (w as usize, h as usize);
+        self.rgb.resize(tw * th * 3, 0);
+        let canvas = (self.canvas.0 as f32, self.canvas.1 as f32);
+        draw(&mut self.rgb, tw, th, canvas, first, 1.0, true);
+        match second {
+            Some(second) => draw(&mut self.rgb, tw, th, canvas, second, opacity, false),
+            None if opacity < 1.0 => {
+                let k = (opacity.clamp(0.0, 1.0) * 256.0) as u32;
+                self.rgb
+                    .iter_mut()
+                    .for_each(|c| *c = ((*c as u32 * k) >> 8) as u8);
+            }
+            None => {}
+        }
+        {
+            let mut lock = out.lock()?;
+            let video_range = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+            write_luma(
+                &self.rgb,
+                tw,
+                th,
+                &mut lock.plane_mut(0)?,
+                matrix,
+                video_range,
+            );
+            write_chroma(
+                &self.rgb,
+                tw,
+                th,
+                &mut lock.plane_mut(1)?,
+                matrix,
+                video_range,
+            );
+        }
+        Some(out.into_shared())
     }
 
     pub fn render_frame(
@@ -200,31 +320,50 @@ impl Compositor {
         target: Target,
         preview_size: Option<(u32, u32)>,
     ) -> Option<PendingRender> {
-        let buffer = self.render(layers, target)?;
-        let preview = preview_size.and_then(|(w, h)| self.render(&[], Target::Preview(w, h)));
-        Some(PendingRender { buffer, preview })
+        self.submit_transition(layers, None, 1.0, target, preview_size)
     }
 
     pub fn submit_transition(
         &mut self,
         first: &[Layer],
-        _second: Option<&[Layer]>,
-        _opacity: f32,
+        second: Option<&[Layer]>,
+        opacity: f32,
         target: Target,
         preview_size: Option<(u32, u32)>,
     ) -> Option<PendingRender> {
-        self.submit_frame(first, target, preview_size)
+        let buffer = self.render_mix(first, second, opacity, target)?;
+        // The preview is the program output scaled down: cheaper than a second compose.
+        let preview =
+            preview_size.and_then(|(w, h)| self.render_preview_from_output(&buffer, w, h));
+        Some(PendingRender { buffer, preview })
     }
 
-    pub fn complete_render(&mut self, pending: PendingRender) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
+    pub fn complete_render(
+        &mut self,
+        pending: PendingRender,
+    ) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
         Some((pending.buffer, pending.preview))
     }
 
     pub fn full_layer(&self, frame: PixelBuffer, opacity: f32) -> Layer {
-        Layer { frame, opacity }
+        let (w, h) = (self.canvas.0 as f32, self.canvas.1 as f32);
+        Layer {
+            content: Content::Frame(frame),
+            x: 0.0,
+            y: 0.0,
+            w,
+            h,
+            opacity,
+            region: FULL_REGION,
+        }
     }
 
-    pub fn render_preview_from_output(&mut self, output: &PixelBuffer, pw: u32, ph: u32) -> Option<PixelBuffer> {
+    pub fn render_preview_from_output(
+        &mut self,
+        output: &PixelBuffer,
+        pw: u32,
+        ph: u32,
+    ) -> Option<PixelBuffer> {
         let layer = self.full_layer(output.clone(), 1.0);
         self.render(&[layer], Target::Preview(pw, ph))
     }
@@ -238,4 +377,386 @@ pub fn image_size(_path: &str) -> Option<(f32, f32)> {
 /// Box size of a countdown. TODO(windows): DirectWrite text measuring.
 pub fn countdown_size(_countdown: &Countdown) -> Option<(f32, f32)> {
     None
+}
+
+/// Converts a frame to tightly packed BGRA (alpha 255), for painting it in the UI.
+pub fn to_bgra(frame: &PixelBuffer) -> Option<Vec<u8>> {
+    let (w, h) = (frame.width(), frame.height());
+    let lock = frame.lock_read()?;
+    let sampler = Sampler::new(frame, &lock)?;
+    let mut out = vec![255u8; w * h * 4];
+    for (y, row) in out.chunks_exact_mut(w * 4).enumerate() {
+        for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let [r, g, b] = sampler.rgb(x, y);
+            px[..3].copy_from_slice(&[b, g, r]);
+        }
+    }
+    Some(out)
+}
+
+/// Reads RGB pixels from a locked frame of any supported format.
+struct Sampler<'a> {
+    format: u32,
+    planes: [Option<platform::cv::Plane<'a>>; 2],
+    /// YCbCr -> RGB: (r_cr, g_cb, g_cr, b_cb).
+    coeffs: (f32, f32, f32, f32),
+    video_range: bool,
+}
+
+impl<'a> Sampler<'a> {
+    fn new(frame: &PixelBuffer, lock: &'a platform::cv::ReadLock<'_>) -> Option<Self> {
+        let format = frame.pixel_format();
+        let coeffs = if frame.is_bt601() {
+            (1.402, 0.344_136, 0.714_136, 1.772)
+        } else {
+            (1.5748, 0.187_324, 0.468_124, 1.8556)
+        };
+        Some(Self {
+            format,
+            planes: [Some(lock.plane(0)?), lock.plane(1)],
+            coeffs,
+            video_range: format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        })
+    }
+
+    #[inline]
+    #[allow(non_upper_case_globals)]
+    fn rgb(&self, x: usize, y: usize) -> [u8; 3] {
+        let Some(p0) = &self.planes[0] else {
+            return [0; 3];
+        };
+        match self.format {
+            kCVPixelFormatType_32BGRA => {
+                let i = y * p0.stride + x * 4;
+                p0.data.get(i..i + 3).map_or([0; 3], |p| [p[2], p[1], p[0]])
+            }
+            kCVPixelFormatType_OneComponent8 => {
+                let v = p0.data.get(y * p0.stride + x).copied().unwrap_or(0);
+                [v; 3]
+            }
+            _ => {
+                let Some(p1) = &self.planes[1] else {
+                    return [0; 3];
+                };
+                let luma = p0.data.get(y * p0.stride + x).copied().unwrap_or(0) as f32;
+                let i = (y / 2) * p1.stride + (x / 2) * 2;
+                let (cb, cr) = p1
+                    .data
+                    .get(i..i + 2)
+                    .map_or((128.0, 128.0), |c| (c[0] as f32, c[1] as f32));
+                let (luma, cb, cr) = if self.video_range {
+                    (
+                        (luma - 16.0) / 219.0,
+                        (cb - 128.0) / 224.0,
+                        (cr - 128.0) / 224.0,
+                    )
+                } else {
+                    (luma / 255.0, (cb - 128.0) / 255.0, (cr - 128.0) / 255.0)
+                };
+                let (r_cr, g_cb, g_cr, b_cb) = self.coeffs;
+                let q = |v: f32| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                [
+                    q(luma + r_cr * cr),
+                    q(luma - g_cb * cb - g_cr * cr),
+                    q(luma + b_cb * cb),
+                ]
+            }
+        }
+    }
+}
+
+/// Blends `layers` into the RGB canvas `rgb` (`tw` x `th`). With `clear`, the
+/// canvas starts from the color of the last opaque full-canvas color layer, or black.
+fn draw(
+    rgb: &mut [u8],
+    tw: usize,
+    th: usize,
+    canvas: (f32, f32),
+    layers: &[Layer],
+    mul: f32,
+    clear: bool,
+) {
+    let (cw, ch) = canvas;
+    let mut layers = layers;
+    if clear {
+        // An opaque color covering the whole canvas hides everything below it.
+        let background = layers
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, l)| match l.content {
+                Content::Color(c)
+                    if l.opacity >= 1.0
+                        && l.x <= 0.0
+                        && l.y <= 0.0
+                        && l.x + l.w >= cw
+                        && l.y + l.h >= ch =>
+                {
+                    Some((i + 1, c))
+                }
+                _ => None,
+            });
+        let (first, color) = background.unwrap_or((0, 0));
+        let fill = [(color >> 16) as u8, (color >> 8) as u8, color as u8];
+        rgb.as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .for_each(|p| p.copy_from_slice(&fill));
+        layers = &layers[first..];
+    }
+    let (sx, sy) = (tw as f32 / cw.max(1.0), th as f32 / ch.max(1.0));
+    for layer in layers {
+        let alpha = ((layer.opacity * mul).clamp(0.0, 1.0) * 256.0) as u32;
+        if alpha == 0 {
+            continue;
+        }
+        // Destination pixels whose centers fall inside the layer.
+        let (lx, ly, lw, lh) = (layer.x * sx, layer.y * sy, layer.w * sx, layer.h * sy);
+        let x0 = (lx.round().max(0.0) as usize).min(tw);
+        let x1 = ((lx + lw).round().max(0.0) as usize).min(tw);
+        let y0 = (ly.round().max(0.0) as usize).min(th);
+        let y1 = ((ly + lh).round().max(0.0) as usize).min(th);
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
+        let blend = |dst: &mut [u8], src: [u8; 3]| {
+            if alpha >= 256 {
+                dst.copy_from_slice(&src);
+            } else {
+                for (d, s) in dst.iter_mut().zip(src) {
+                    *d = ((s as u32 * alpha + *d as u32 * (256 - alpha)) >> 8) as u8;
+                }
+            }
+        };
+        match &layer.content {
+            Content::Color(c) => {
+                let src = [(c >> 16) as u8, (c >> 8) as u8, *c as u8];
+                for y in y0..y1 {
+                    let row = &mut rgb[(y * tw + x0) * 3..(y * tw + x1) * 3];
+                    row.as_chunks_mut::<3>()
+                        .0
+                        .iter_mut()
+                        .for_each(|p| blend(p, src));
+                }
+            }
+            Content::Frame(frame) => {
+                let Some(lock) = frame.lock_read() else {
+                    continue;
+                };
+                let Some(sampler) = Sampler::new(frame, &lock) else {
+                    continue;
+                };
+                let (iw, ih) = (frame.width(), frame.height());
+                let [u0, v0, u1, v1] = layer.region;
+                // Nearest source pixel for each destination column and row.
+                let pick = |d: usize, start: f32, len: f32, a: f32, b: f32, size: usize| {
+                    let t = ((d as f32 + 0.5 - start) / len.max(1e-3)).clamp(0.0, 1.0);
+                    (((a + t * (b - a)) * size as f32) as usize).min(size - 1)
+                };
+                let cols: Vec<usize> = (x0..x1).map(|x| pick(x, lx, lw, u0, u1, iw)).collect();
+                for y in y0..y1 {
+                    let src_y = pick(y, ly, lh, v0, v1, ih);
+                    let row = &mut rgb[(y * tw + x0) * 3..(y * tw + x1) * 3];
+                    for (p, &src_x) in row.as_chunks_mut::<3>().0.iter_mut().zip(&cols) {
+                        blend(p, sampler.rgb(src_x, src_y));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// RGB -> (Y, Cb, Cr) in 0..=255 for the given matrix and range.
+#[inline]
+fn ycbcr([r, g, b]: [u8; 3], matrix: ColorMatrix, video_range: bool) -> (f32, f32, f32) {
+    let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let (y, cb, cr) = match matrix {
+        ColorMatrix::Bt709 => {
+            let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            (y, (b - y) / 1.8556, (r - y) / 1.5748)
+        }
+        ColorMatrix::Bt601 => {
+            let y = 0.299 * r + 0.587 * g + 0.114 * b;
+            (y, (b - y) / 1.772, (r - y) / 1.402)
+        }
+    };
+    if video_range {
+        (16.0 + y * 219.0, 128.0 + cb * 224.0, 128.0 + cr * 224.0)
+    } else {
+        (y * 255.0, 128.0 + cb * 255.0, 128.0 + cr * 255.0)
+    }
+}
+
+fn q8(v: f32) -> u8 {
+    (v + 0.5).clamp(0.0, 255.0) as u8
+}
+
+fn px(rgb: &[u8], i: usize) -> [u8; 3] {
+    [rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]]
+}
+
+fn write_luma(
+    rgb: &[u8],
+    tw: usize,
+    th: usize,
+    plane: &mut platform::cv::PlaneMut<'_>,
+    matrix: ColorMatrix,
+    video_range: bool,
+) {
+    for y in 0..th.min(plane.height) {
+        let row = &mut plane.data[y * plane.stride..][..tw.min(plane.width)];
+        for (x, out) in row.iter_mut().enumerate() {
+            *out = q8(ycbcr(px(rgb, y * tw + x), matrix, video_range).0);
+        }
+    }
+}
+
+/// Interleaved CbCr at half resolution, averaging each 2x2 block.
+fn write_chroma(
+    rgb: &[u8],
+    tw: usize,
+    th: usize,
+    plane: &mut platform::cv::PlaneMut<'_>,
+    matrix: ColorMatrix,
+    video_range: bool,
+) {
+    for cy in 0..plane.height {
+        let row = &mut plane.data[cy * plane.stride..][..plane.width * 2];
+        for cx in 0..plane.width {
+            let (mut cb, mut cr) = (0.0, 0.0);
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let (x, y) = ((cx * 2 + dx).min(tw - 1), (cy * 2 + dy).min(th - 1));
+                let (_, b, r) = ycbcr(px(rgb, y * tw + x), matrix, video_range);
+                cb += b;
+                cr += r;
+            }
+            row[cx * 2] = q8(cb / 4.0);
+            row[cx * 2 + 1] = q8(cr / 4.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Source;
+    use platform::cv::PixelBufferMut;
+
+    fn bgra(w: u32, h: u32, b: u8, g: u8, r: u8) -> PixelBuffer {
+        let mut frame =
+            PixelBufferMut::new(w, h, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap();
+        {
+            let mut lock = frame.lock().unwrap();
+            let plane = lock.plane_mut(0).unwrap();
+            plane
+                .data
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .for_each(|p| p.copy_from_slice(&[b, g, r, 255]));
+        }
+        frame.into_shared()
+    }
+
+    fn luma_at(frame: &PixelBuffer, x: usize, y: usize) -> u8 {
+        let lock = frame.lock_read().unwrap();
+        let plane = lock.plane(0).unwrap();
+        plane.data[y * plane.stride + x]
+    }
+
+    fn compositor(w: u32, h: u32) -> Compositor {
+        let mut comp = Compositor::new(MetalResources::prepare().unwrap());
+        comp.set_canvas(w, h);
+        comp
+    }
+
+    #[test]
+    fn empty_scene_renders_video_range_black() {
+        let mut comp = compositor(64, 32);
+        let out = comp.render(&[], Target::Program).unwrap();
+        assert_eq!((out.width(), out.height()), (64, 32));
+        assert_eq!(
+            out.pixel_format(),
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        );
+        assert_eq!(luma_at(&out, 10, 10), 16);
+    }
+
+    #[test]
+    fn full_canvas_color_becomes_the_background() {
+        let mut comp = compositor(64, 32);
+        let mut scene = Scene::new("s");
+        scene.sources.push(Source::new(
+            "white",
+            SourceKind::Color { rgb: 0xffffff },
+            (64, 32),
+        ));
+        let layers = comp.compose_at(&scene, 0, |_| None);
+        let out = comp.render(&layers, Target::Program).unwrap();
+        assert_eq!(luma_at(&out, 0, 0), 235);
+        assert_eq!(luma_at(&out, 63, 31), 235);
+    }
+
+    #[test]
+    fn live_frame_is_contained_and_notes_its_size() {
+        let mut comp = compositor(64, 32);
+        let mut scene = Scene::new("s");
+        let mut source = Source::new(
+            "screen",
+            SourceKind::Display {
+                display_id: 1,
+                show_cursor: false,
+                uuid: None,
+            },
+            (64, 32),
+        );
+        source.set_rect((0.0, 0.0, 64.0, 32.0));
+        scene.sources.push(source);
+        let id = scene.sources[0].id;
+        // A square white frame in a 2:1 box sits centered, black bars on the sides.
+        let layers = comp.compose_at(&scene, 0, |_| {
+            Some(SourceFrame {
+                frame: bgra(8, 8, 255, 255, 255),
+                person: None,
+            })
+        });
+        assert_eq!(comp.native_sizes.get(&id), Some(&(8.0, 8.0)));
+        assert!(comp.take_sizes_changed());
+        let out = comp.render(&layers, Target::Program).unwrap();
+        assert_eq!(luma_at(&out, 32, 16), 235);
+        assert_eq!(luma_at(&out, 2, 16), 16);
+        assert_eq!(luma_at(&out, 61, 16), 16);
+    }
+
+    #[test]
+    fn preview_is_full_range_and_round_trips_to_bgra() {
+        let mut comp = compositor(64, 32);
+        let program = comp
+            .render(
+                &[comp.full_layer(bgra(64, 32, 0, 0, 255), 1.0)],
+                Target::Program,
+            )
+            .unwrap();
+        let preview = comp.render_preview_from_output(&program, 33, 17).unwrap();
+        assert_eq!((preview.width(), preview.height()), (32, 16));
+        assert_eq!(
+            preview.pixel_format(),
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        );
+        let pixels = to_bgra(&preview).unwrap();
+        let [b, g, r] = [pixels[0], pixels[1], pixels[2]];
+        assert!(r > 240 && g < 20 && b < 20, "expected red, got {r} {g} {b}");
+    }
+
+    #[test]
+    fn fade_to_black_scales_the_frame() {
+        let mut comp = compositor(16, 16);
+        let white = [comp.full_layer(bgra(16, 16, 255, 255, 255), 1.0)];
+        let pending = comp
+            .submit_transition(&white, None, 0.5, Target::Program, None)
+            .unwrap();
+        let (out, _) = comp.complete_render(pending).unwrap();
+        let y = luma_at(&out, 8, 8);
+        assert!((120..=130).contains(&y), "half-faded luma was {y}");
+    }
 }

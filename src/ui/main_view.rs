@@ -2131,10 +2131,49 @@ impl Render for TopBar {
 // Preview
 // =====================================================================
 
+#[cfg(windows)]
+type PreviewImages = Vec<(Canvas, crate::engine::sys::PixelBuffer, std::sync::Arc<gpui_kit::RenderImage>)>;
+
+/// Paints a preview frame as a GPUI image. A new frame replaces the canvas's
+/// previous image, which is released from the sprite atlas.
+#[cfg(windows)]
+fn paint_preview_image(
+    images: &mut PreviewImages,
+    canvas: Canvas,
+    rect: Bounds<Pixels>,
+    frame: &crate::engine::sys::PixelBuffer,
+    window: &mut Window,
+) {
+    let cached = images.iter().position(|(c, ..)| *c == canvas);
+    let image = match cached {
+        Some(i) if images[i].1 == *frame => images[i].2.clone(),
+        _ => {
+            let Some(bgra) = compositor::to_bgra(frame) else { return };
+            let Some(buffer) = image::RgbaImage::from_raw(frame.width() as u32, frame.height() as u32, bgra) else {
+                return;
+            };
+            let image = std::sync::Arc::new(gpui_kit::RenderImage::new([image::Frame::new(buffer)]));
+            let entry = (canvas, frame.clone(), image.clone());
+            match cached {
+                Some(i) => {
+                    let (_, _, old) = std::mem::replace(&mut images[i], entry);
+                    window.drop_image(old).ok();
+                }
+                None => images.push(entry),
+            }
+            image
+        }
+    };
+    window.paint_image(rect, rect, Default::default(), image, 0, false).ok();
+}
+
 struct PreviewView {
     main: Entity<MainView>,
     engine: Engine,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Last preview frame of each canvas and its uploaded image.
+    #[cfg(windows)]
+    images: Rc<std::cell::RefCell<PreviewImages>>,
     #[cfg(test)]
     renders: usize,
     _subs: [Subscription; 2],
@@ -2262,6 +2301,8 @@ impl PreviewView {
             main,
             engine,
             bounds: Rc::new(Cell::new(None)),
+            #[cfg(windows)]
+            images: Rc::default(),
             #[cfg(test)]
             renders: 0,
             _subs,
@@ -2415,6 +2456,8 @@ impl Render for PreviewView {
 
         let engine = self.engine.clone();
         let bounds_cell = self.bounds.clone();
+        #[cfg(windows)]
+        let images = self.images.clone();
         let accent = palette::accent();
         div()
             .id("stage")
@@ -2476,9 +2519,8 @@ impl Render for PreviewView {
                                     if let Some((_, frame)) = frames.iter().find(|(c, _)| c == canvas) {
                                         #[cfg(target_os = "macos")]
                                         window.paint_surface(*rect, frame.0.clone());
-                                        // TODO(windows): paint the NV12 frame as a GPUI image.
                                         #[cfg(windows)]
-                                        let _ = (rect, frame);
+                                        paint_preview_image(&mut images.borrow_mut(), *canvas, *rect, frame, window);
                                     }
                                 }
                                 if rects.len() > 1 {
