@@ -13,7 +13,7 @@ pub type Error = windows::core::Error;
 
 /// Starts Media Foundation once and keeps a multithreaded apartment alive for
 /// the whole process, so encoders can be called from any thread.
-fn startup() -> Result<(), Error> {
+pub(crate) fn startup() -> Result<(), Error> {
     static STARTED: OnceLock<Result<(), Error>> = OnceLock::new();
     STARTED
         .get_or_init(|| {

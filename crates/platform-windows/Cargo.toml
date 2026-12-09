@@ -11,6 +11,7 @@ name = "platform_windows"
 
 [dependencies]
 log = "0.4.35"
+windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Foundation",
     "Graphics",
@@ -37,4 +38,8 @@ windows = { version = "0.62", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
+    "Win32_Media_Audio",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_System_Performance",
 ] }
