@@ -1,5 +1,6 @@
-//! Media Foundation encoders: H.264 video and AAC audio, both as synchronous
-//! transforms (MFT) fed from CPU memory.
+//! Media Foundation encoders: H.264 or HEVC video and AAC audio, fed from CPU
+//! memory. Video prefers the hardware transform (asynchronous, driven by
+//! events) and falls back to the software one (synchronous).
 
 use crate::cv::{PixelBuffer, Plane};
 use std::mem::ManuallyDrop;
@@ -39,12 +40,14 @@ pub(crate) fn startup() -> Result<(), Error> {
         .clone()
 }
 
-/// First synchronous transform that converts `input` into `output`.
+/// First transform that converts `input` into `output`: a hardware one
+/// (unlocked for asynchronous use) when `hardware`, else a synchronous one.
 fn find_transform(
     category: GUID,
     major: GUID,
     input: GUID,
     output: GUID,
+    hardware: bool,
 ) -> Result<IMFTransform, Error> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: major,
@@ -56,7 +59,11 @@ fn find_transform(
     };
     let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
-    let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+    let flags = if hardware {
+        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER
+    } else {
+        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER
+    };
     // SAFETY: valid pointers; on success we own `count` activation objects.
     unsafe {
         MFTEnumEx(
@@ -81,7 +88,15 @@ fn find_transform(
         // SAFETY: the array was allocated by MFTEnumEx; its entries were released above.
         unsafe { CoTaskMemFree(Some(list as *const _)) };
     }
-    result
+    let mft = result?;
+    if hardware {
+        // SAFETY: valid transform; an asynchronous MFT must be unlocked before use.
+        unsafe {
+            mft.GetAttributes()?
+                .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
+        }?;
+    }
+    Ok(mft)
 }
 
 fn pack(high: u32, low: u32) -> u64 {
@@ -97,17 +112,32 @@ pub struct Encoded {
     pub keyframe: bool,
 }
 
-/// A synchronous transform with one input and one output stream.
+/// A transform with one input and one output stream. Synchronous ones are
+/// polled; asynchronous (hardware) ones say through events when they want
+/// input or have output.
 struct Transform {
     mft: IMFTransform,
+    /// Event queue of an asynchronous transform.
+    events: Option<IMFMediaEventGenerator>,
+    /// Inputs the asynchronous transform asked for and has not received yet.
+    wanted: u32,
     provides_samples: bool,
     output_size: u32,
 }
 
 impl Transform {
     fn new(mft: IMFTransform) -> Self {
+        // SAFETY: valid transform.
+        let asynchronous = unsafe { mft.GetAttributes() }
+            .and_then(|attributes| unsafe { attributes.GetUINT32(&MF_TRANSFORM_ASYNC) })
+            .is_ok_and(|value| value != 0);
+        let events = asynchronous
+            .then(|| mft.cast::<IMFMediaEventGenerator>().ok())
+            .flatten();
         let mut transform = Self {
             mft,
+            events,
+            wanted: 0,
             provides_samples: false,
             output_size: 0,
         };
@@ -138,6 +168,15 @@ impl Transform {
 
     /// Feeds one sample, first draining output if the transform is full.
     fn push(&mut self, sample: &IMFSample, out: &mut Vec<Encoded>) -> Result<(), Error> {
+        if let Some(events) = self.events.clone() {
+            while self.wanted == 0 {
+                self.next_event(&events, true, out)?;
+            }
+            // SAFETY: valid transform and sample; the transform asked for input.
+            unsafe { self.mft.ProcessInput(0, sample, 0) }?;
+            self.wanted -= 1;
+            return Ok(());
+        }
         // SAFETY: valid transform and sample.
         match unsafe { self.mft.ProcessInput(0, sample, 0) } {
             Err(e) if e.code() == MF_E_NOTACCEPTING => {
@@ -151,6 +190,46 @@ impl Transform {
 
     /// Takes every output the transform has ready.
     fn pull(&mut self, out: &mut Vec<Encoded>) -> Result<(), Error> {
+        if let Some(events) = self.events.clone() {
+            while self.next_event(&events, false, out)? != Event::None {}
+            return Ok(());
+        }
+        while self.output(out)? {}
+        Ok(())
+    }
+
+    /// Handles one event of an asynchronous transform, waiting for it when `wait`.
+    fn next_event(
+        &mut self,
+        events: &IMFMediaEventGenerator,
+        wait: bool,
+        out: &mut Vec<Encoded>,
+    ) -> Result<Event, Error> {
+        let flags = if wait {
+            MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)
+        } else {
+            MF_EVENT_FLAG_NO_WAIT
+        };
+        // SAFETY: valid event generator.
+        let event = match unsafe { events.GetEvent(flags) } {
+            Ok(event) => event,
+            Err(e) if !wait && e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(Event::None),
+            Err(e) => return Err(e),
+        };
+        // SAFETY: valid event.
+        let kind = unsafe { event.GetType() }? as i32;
+        if kind == METransformNeedInput.0 {
+            self.wanted += 1;
+        } else if kind == METransformHaveOutput.0 {
+            self.output(out)?;
+        } else if kind == METransformDrainComplete.0 {
+            return Ok(Event::Drained);
+        }
+        Ok(Event::Other)
+    }
+
+    /// Takes one output sample. `false` when the transform needs more input.
+    fn output(&mut self, out: &mut Vec<Encoded>) -> Result<bool, Error> {
         loop {
             let sample = if self.provides_samples {
                 None
@@ -174,8 +253,9 @@ impl Transform {
                     if let Some(sample) = sample {
                         out.push(read_sample(&sample)?);
                     }
+                    return Ok(true);
                 }
-                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(false),
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     // SAFETY: valid transform.
                     let kind = unsafe { self.mft.GetOutputAvailableType(0, 0) }?;
@@ -191,12 +271,24 @@ impl Transform {
     fn drain(&mut self, out: &mut Vec<Encoded>) -> Result<(), Error> {
         self.message(MFT_MESSAGE_NOTIFY_END_OF_STREAM)?;
         self.message(MFT_MESSAGE_COMMAND_DRAIN)?;
+        if let Some(events) = self.events.clone() {
+            while self.next_event(&events, true, out)? != Event::Drained {}
+            return Ok(());
+        }
         self.pull(out)
     }
 
     fn flush(&self) {
         let _ = self.message(MFT_MESSAGE_COMMAND_FLUSH);
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Event {
+    /// Nothing was waiting.
+    None,
+    Drained,
+    Other,
 }
 
 fn memory_sample(size: u32) -> Result<IMFSample, Error> {
@@ -245,17 +337,22 @@ fn read_sample(sample: &IMFSample) -> Result<Encoded, Error> {
     })
 }
 
-// ---------- H.264 ----------
+// ---------- Video (H.264 / HEVC) ----------
 
 #[derive(Clone, Debug)]
-pub struct H264Settings {
+pub struct VideoSettings {
+    /// HEVC instead of H.264.
+    pub hevc: bool,
+    /// Try the hardware encoder first (falls back to software).
+    pub hardware: bool,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
     pub bitrate_bps: u32,
     /// Frames between keyframes.
     pub gop: u32,
-    /// `eAVEncH264VProfile`: 66 baseline, 77 main, 100 high.
+    /// `eAVEncH264VProfile` (66 baseline, 77 main, 100 high) or
+    /// `eAVEncH265VProfile` (1 = Main 4:2:0 8-bit).
     pub profile: u32,
     pub cbr: bool,
     /// Constant quality 0..=100; replaces the bitrate modes when set.
@@ -263,22 +360,45 @@ pub struct H264Settings {
     pub low_latency: bool,
 }
 
-/// H.264 encoder fed with NV12 frames. Output is Annex B.
-pub struct H264Encoder {
+/// H.264 or HEVC encoder fed with NV12 frames. Output is Annex B.
+pub struct VideoEncoder {
     transform: Transform,
     codec: Option<ICodecAPI>,
     width: u32,
     height: u32,
+    hardware: bool,
 }
 
-impl H264Encoder {
-    pub fn new(s: &H264Settings) -> Result<Self, Error> {
+impl VideoEncoder {
+    /// The hardware encoder when asked for and available, else the software one.
+    pub fn new(s: &VideoSettings) -> Result<Self, Error> {
         startup()?;
+        if s.hardware {
+            match Self::open(s, true) {
+                Ok(encoder) => return Ok(encoder),
+                Err(e) => log::info!("No hardware video encoder, using software: {e}"),
+            }
+        }
+        Self::open(s, false)
+    }
+
+    /// `true` when the hardware encoder is in use.
+    pub fn hardware(&self) -> bool {
+        self.hardware
+    }
+
+    fn open(s: &VideoSettings, hardware: bool) -> Result<Self, Error> {
+        let format = if s.hevc {
+            MFVideoFormat_HEVC
+        } else {
+            MFVideoFormat_H264
+        };
         let mft = find_transform(
             MFT_CATEGORY_VIDEO_ENCODER,
             MFMediaType_Video,
             MFVideoFormat_NV12,
-            MFVideoFormat_H264,
+            format,
+            hardware,
         )?;
         let codec = mft.cast::<ICodecAPI>().ok();
         if let Some(codec) = &codec {
@@ -330,7 +450,7 @@ impl H264Encoder {
         unsafe {
             let output = MFCreateMediaType()?;
             output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            output.SetGUID(&MF_MT_SUBTYPE, &format)?;
             output.SetUINT32(&MF_MT_AVG_BITRATE, s.bitrate_bps)?;
             output.SetUINT64(&MF_MT_FRAME_SIZE, pack(s.width, s.height))?;
             output.SetUINT64(&MF_MT_FRAME_RATE, pack(s.fps.max(1), 1))?;
@@ -356,6 +476,7 @@ impl H264Encoder {
             codec,
             width: s.width,
             height: s.height,
+            hardware,
         })
     }
 
@@ -411,7 +532,7 @@ impl H264Encoder {
         Ok(out)
     }
 
-    /// SPS/PPS in Annex B, when the encoder publishes them on its output type.
+    /// Parameter sets in Annex B, when the encoder publishes them on its output type.
     pub fn sequence_header(&self) -> Option<Vec<u8>> {
         // SAFETY: valid transform; the blob is copied into our buffer.
         unsafe {
@@ -484,6 +605,7 @@ impl AacTransform {
             MFMediaType_Audio,
             MFAudioFormat_PCM,
             MFAudioFormat_AAC,
+            false,
         )?;
         let bytes_per_second = [12_000u32, 16_000, 20_000, 24_000]
             .into_iter()
@@ -564,23 +686,29 @@ mod tests {
         ColorMatrix, PixelBufferMut, formats::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     };
 
-    fn settings() -> H264Settings {
-        H264Settings {
+    fn settings(hevc: bool, hardware: bool) -> VideoSettings {
+        VideoSettings {
+            hevc,
+            hardware,
             width: 320,
             height: 180,
             fps: 30,
             bitrate_bps: 800_000,
             gop: 30,
-            profile: 100,
+            profile: if hevc { 1 } else { 100 },
             cbr: true,
             quality: None,
             low_latency: true,
         }
     }
 
-    #[test]
-    fn h264_first_frame_is_an_annex_b_keyframe() {
-        let mut encoder = H264Encoder::new(&settings()).expect("H.264 encoder");
+    /// Encodes ten frames; `None` when this machine has no such encoder.
+    fn encode_ten(hevc: bool, hardware: bool) -> Option<(bool, Vec<Encoded>)> {
+        let mut encoder = match VideoEncoder::new(&settings(hevc, hardware)) {
+            Ok(encoder) => encoder,
+            Err(e) if e.code() == MF_E_TOPO_CODEC_NOT_FOUND => return None,
+            Err(e) => panic!("video encoder: {e}"),
+        };
         let frame = PixelBufferMut::new(
             320,
             180,
@@ -589,12 +717,57 @@ mod tests {
         )
         .unwrap()
         .into_shared();
-        let mut out = encoder.encode(&frame, 0, 333_333, true).unwrap();
+        let mut out = Vec::new();
+        for i in 0..10 {
+            out.extend(
+                encoder
+                    .encode(&frame, i * 333_333, 333_333, i == 0)
+                    .unwrap(),
+            );
+        }
         out.extend(encoder.finish().unwrap());
+        Some((encoder.hardware(), out))
+    }
+
+    fn assert_keyframe_first(out: &[Encoded]) {
         let first = out.first().expect("at least one frame");
         assert!(first.keyframe);
         assert!(first.data.starts_with(&[0, 0, 0, 1]) || first.data.starts_with(&[0, 0, 1]));
         assert_eq!(first.time, 0);
+        assert_eq!(out.len(), 10, "every frame comes out after the drain");
+    }
+
+    #[test]
+    fn h264_first_frame_is_an_annex_b_keyframe() {
+        let (hardware, out) = encode_ten(false, false).expect("software H.264 ships with Windows");
+        assert!(!hardware);
+        assert_keyframe_first(&out);
+    }
+
+    #[test]
+    fn hardware_encoders_report_themselves_and_keep_every_frame() {
+        for hevc in [false, true] {
+            if let Some((_, out)) = encode_ten(hevc, true) {
+                assert_keyframe_first(&out);
+            }
+        }
+    }
+
+    #[test]
+    fn hevc_first_frame_carries_vps_sps_pps() {
+        let Some((_, out)) = encode_ten(true, false) else {
+            return; // The HEVC extension is not installed.
+        };
+        assert_keyframe_first(&out);
+        let first = &out[0].data;
+        let types: Vec<u8> = first
+            .windows(4)
+            .filter(|w| w[..3] == [0, 0, 1])
+            .map(|w| (w[3] >> 1) & 0x3F)
+            .collect();
+        for kind in [32, 33, 34] {
+            assert!(types.contains(&kind), "NAL type {kind} in {types:?}");
+        }
     }
 
     #[test]

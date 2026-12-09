@@ -1,9 +1,10 @@
-//! Video encoder over the Media Foundation H.264 transform.
+//! Video encoder over the Media Foundation H.264 / HEVC transforms (hardware
+//! when there is one, else software).
 //!
 //! A worker thread owns the transform: `encode_at` only queues the frame, so
 //! the render loop never waits for the encoder. Output (Annex B) becomes FLV
-//! packets: an AVC sequence header whenever SPS/PPS change, then AVCC frames.
-//! TODO(windows): hardware (async) MFT and HEVC.
+//! packets: a sequence header (avcC / hvcC) whenever the parameter sets
+//! change, then frames with length-prefixed NAL units.
 
 use crate::config::{EncoderKind, H264Profile, RateControl};
 use crate::engine::flv;
@@ -11,7 +12,7 @@ use crate::engine::flv::MediaPacket;
 use crate::engine::sys::PixelBuffer;
 use crate::i18n::tr;
 use anyhow::{Result, anyhow, bail};
-use platform::mf::{Encoded, H264Encoder, H264Settings};
+use platform::mf::{self, Encoded, VideoSettings};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -85,6 +86,7 @@ pub struct VideoEncoder {
     counters: Arc<Counters>,
     keyframe_pending: AtomicBool,
     bitrate_kbps: AtomicU32,
+    hardware: bool,
 }
 
 impl VideoEncoder {
@@ -108,29 +110,20 @@ impl VideoEncoder {
         sink: PacketSink,
         _keyframes: Arc<KeyframeClock>,
     ) -> Result<Self> {
-        if cfg.kind == EncoderKind::HevcHardware {
-            bail!(
-                "{}",
-                tr(
-                    "HEVC aún no está disponible en Windows; usa H.264",
-                    "HEVC is not available on Windows yet; use H.264"
-                )
-            );
-        }
         let settings = settings(cfg);
         let counters = Arc::new(Counters {
             encoded: AtomicU64::new(0),
             failed: AtomicU64::new(0),
         });
         let (jobs, rx) = sync_channel::<Job>(2);
-        let (ready_tx, ready_rx) = sync_channel::<std::result::Result<(), String>>(1);
+        let (ready_tx, ready_rx) = sync_channel::<std::result::Result<bool, String>>(1);
         let worker_counters = counters.clone();
         let worker = std::thread::Builder::new()
             .name("midulive-mf-encode".into())
             .spawn(move || {
-                let mut encoder = match H264Encoder::new(&settings) {
+                let mut encoder = match mf::VideoEncoder::new(&settings) {
                     Ok(encoder) => {
-                        let _ = ready_tx.send(Ok(()));
+                        let _ = ready_tx.send(Ok(encoder.hardware()));
                         encoder
                     }
                     Err(e) => {
@@ -141,7 +134,8 @@ impl VideoEncoder {
                 let mut out = Output {
                     sink,
                     track,
-                    avcc: Vec::new(),
+                    hevc: settings.hevc,
+                    config: Vec::new(),
                 };
                 for job in rx {
                     match job {
@@ -162,33 +156,33 @@ impl VideoEncoder {
                                     let failed =
                                         worker_counters.failed.fetch_add(1, Ordering::Relaxed) + 1;
                                     if failed.is_power_of_two() {
-                                        log::warn!("H.264 encode failed ({failed} so far): {e}");
+                                        log::warn!("Video encode failed ({failed} so far): {e}");
                                     }
                                 }
                             }
                         }
                         Job::Bitrate(kbps) => {
                             if !encoder.set_bitrate(kbps.saturating_mul(1000)) {
-                                log::debug!("The H.264 encoder kept its bitrate");
+                                log::debug!("The video encoder kept its bitrate");
                             }
                         }
                     }
                 }
                 match encoder.finish() {
                     Ok(units) => out.emit(units),
-                    Err(e) => log::debug!("H.264 drain failed: {e}"),
+                    Err(e) => log::debug!("Video drain failed: {e}"),
                 }
             })
             .map_err(|e| anyhow!("{e}"))?;
-        match ready_rx.recv() {
-            Ok(Ok(())) => {}
+        let hardware = match ready_rx.recv() {
+            Ok(Ok(hardware)) => hardware,
             Ok(Err(e)) => {
                 let _ = worker.join();
                 bail!(
                     "{}: {e}",
                     tr(
-                        "No se pudo crear el codificador H.264",
-                        "Could not create the H.264 encoder"
+                        "No se pudo crear el codificador de video",
+                        "Could not create the video encoder"
                     )
                 );
             }
@@ -197,24 +191,24 @@ impl VideoEncoder {
                 bail!(
                     "{}",
                     tr(
-                        "No se pudo crear el codificador H.264",
-                        "Could not create the H.264 encoder"
+                        "No se pudo crear el codificador de video",
+                        "Could not create the video encoder"
                     )
                 );
             }
-        }
+        };
         Ok(Self {
             jobs: Mutex::new(Some(jobs)),
             worker: Some(worker),
             counters,
             keyframe_pending: AtomicBool::new(true),
             bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps),
+            hardware,
         })
     }
 
-    /// Software for now: the hardware transforms are asynchronous.
     pub fn hardware(&self) -> Option<bool> {
-        Some(false)
+        Some(self.hardware)
     }
 
     pub fn bitrate_kbps(&self) -> u32 {
@@ -296,15 +290,19 @@ impl Drop for VideoEncoder {
     }
 }
 
-fn settings(cfg: &VideoEncoderConfig) -> H264Settings {
+fn settings(cfg: &VideoEncoderConfig) -> VideoSettings {
     let fps = cfg.fps.max(1);
-    H264Settings {
+    let hevc = cfg.kind.is_hevc();
+    VideoSettings {
+        hevc,
+        hardware: cfg.kind != EncoderKind::H264Software,
         width: cfg.width & !1,
         height: cfg.height & !1,
         fps,
         bitrate_bps: cfg.bitrate_kbps.max(1).saturating_mul(1000),
         gop: fps.saturating_mul(cfg.keyframe_sec.max(1)),
         profile: match cfg.profile {
+            _ if hevc => 1, // Main 4:2:0 8-bit.
             H264Profile::Baseline => 66,
             H264Profile::Main => 77,
             H264Profile::High => 100,
@@ -321,34 +319,41 @@ fn settings(cfg: &VideoEncoderConfig) -> H264Settings {
 struct Output {
     sink: PacketSink,
     track: u8,
-    /// Last sequence header sent.
-    avcc: Vec<u8>,
+    hevc: bool,
+    /// Last decoder configuration record sent (avcC or hvcC).
+    config: Vec<u8>,
 }
 
 impl Output {
     fn emit(&mut self, units: Vec<Encoded>) {
         for unit in units {
             let ts_ms = (unit.time.max(0) / 10_000) as u32;
-            let Some(frame) = AnnexB::parse(&unit.data) else {
+            let Some(frame) = AnnexB::parse(&unit.data, self.hevc) else {
                 continue;
             };
-            if let Some(avcc) = frame.avcc.filter(|avcc| *avcc != self.avcc) {
-                let mut header = flv::video_sequence_header_track(&avcc, false, self.track);
+            if let Some(config) = frame.config.filter(|config| *config != self.config) {
+                let mut header = flv::video_sequence_header_track(&config, self.hevc, self.track);
                 header.ts_ms = ts_ms;
                 (self.sink)(header);
-                self.avcc = avcc;
+                self.config = config;
             }
-            if self.avcc.is_empty() || frame.body.is_empty() {
+            if self.config.is_empty() || frame.body.is_empty() {
                 continue;
             }
             let keyframe = frame.keyframe || unit.keyframe;
             let body = frame.body;
-            if let Some(packet) =
-                flv::video_frame_track(body.len(), keyframe, ts_ms, 0, false, self.track, |out| {
+            if let Some(packet) = flv::video_frame_track(
+                body.len(),
+                keyframe,
+                ts_ms,
+                0,
+                self.hevc,
+                self.track,
+                |out| {
                     out.extend_from_slice(&body);
                     true
-                })
-            {
+                },
+            ) {
                 (self.sink)(packet);
             }
         }
@@ -358,45 +363,239 @@ impl Output {
 /// One access unit converted from Annex B.
 #[derive(Debug, PartialEq)]
 struct AnnexB {
-    /// `AVCDecoderConfigurationRecord`, when the unit carries SPS and PPS.
-    avcc: Option<Vec<u8>>,
-    /// NAL units with 4-byte big-endian lengths (no SPS, PPS or AUD).
+    /// Decoder configuration record (avcC or hvcC), when the unit carries the
+    /// parameter sets.
+    config: Option<Vec<u8>>,
+    /// NAL units with 4-byte big-endian lengths (no parameter sets or AUD).
     body: Vec<u8>,
     keyframe: bool,
 }
 
 impl AnnexB {
-    fn parse(data: &[u8]) -> Option<Self> {
-        let (mut sps, mut pps, mut body, mut keyframe) = (None, None, Vec::new(), false);
+    fn parse(data: &[u8], hevc: bool) -> Option<Self> {
+        let (mut vps, mut sps, mut pps, mut body, mut keyframe) =
+            (None, None, None, Vec::new(), false);
         for nal in nal_units(data) {
-            match nal[0] & 0x1F {
-                7 => sps = Some(nal),
-                8 => pps = Some(nal),
-                9 => {}
-                kind => {
-                    keyframe |= kind == 5;
+            let kind = if hevc {
+                nal_kind_hevc(nal)?
+            } else {
+                Kind::from_h264(nal[0] & 0x1F)
+            };
+            match kind {
+                Kind::Vps => vps = Some(nal),
+                Kind::Sps => sps = Some(nal),
+                Kind::Pps => pps = Some(nal),
+                Kind::Delimiter => {}
+                Kind::Slice { key } => {
+                    keyframe |= key;
                     body.extend_from_slice(&u32::try_from(nal.len()).ok()?.to_be_bytes());
                     body.extend_from_slice(nal);
                 }
             }
         }
-        let avcc = match (sps, pps) {
-            (Some(sps), Some(pps)) if sps.len() >= 4 => {
-                let mut record = vec![1, sps[1], sps[2], sps[3], 0xFF, 0xE1];
-                record.extend_from_slice(&u16::try_from(sps.len()).ok()?.to_be_bytes());
-                record.extend_from_slice(sps);
-                record.push(1);
-                record.extend_from_slice(&u16::try_from(pps.len()).ok()?.to_be_bytes());
-                record.extend_from_slice(pps);
-                Some(record)
-            }
+        let config = match (hevc, vps, sps, pps) {
+            (false, _, Some(sps), Some(pps)) => avcc(sps, pps),
+            (true, Some(vps), Some(sps), Some(pps)) => hvcc(vps, sps, pps),
             _ => None,
         };
         Some(Self {
-            avcc,
+            config,
             body,
             keyframe,
         })
+    }
+}
+
+enum Kind {
+    Vps,
+    Sps,
+    Pps,
+    Delimiter,
+    Slice { key: bool },
+}
+
+impl Kind {
+    fn from_h264(kind: u8) -> Self {
+        match kind {
+            7 => Kind::Sps,
+            8 => Kind::Pps,
+            9 => Kind::Delimiter,
+            kind => Kind::Slice { key: kind == 5 },
+        }
+    }
+}
+
+fn nal_kind_hevc(nal: &[u8]) -> Option<Kind> {
+    if nal.len() < 2 {
+        return None;
+    }
+    Some(match (nal[0] >> 1) & 0x3F {
+        32 => Kind::Vps,
+        33 => Kind::Sps,
+        34 => Kind::Pps,
+        35 => Kind::Delimiter,
+        kind => Kind::Slice {
+            key: (16..=23).contains(&kind),
+        },
+    })
+}
+
+/// `AVCDecoderConfigurationRecord`.
+fn avcc(sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
+    if sps.len() < 4 {
+        return None;
+    }
+    let mut record = vec![1, sps[1], sps[2], sps[3], 0xFF, 0xE1];
+    record.extend_from_slice(&u16::try_from(sps.len()).ok()?.to_be_bytes());
+    record.extend_from_slice(sps);
+    record.push(1);
+    record.extend_from_slice(&u16::try_from(pps.len()).ok()?.to_be_bytes());
+    record.extend_from_slice(pps);
+    Some(record)
+}
+
+/// `HEVCDecoderConfigurationRecord` (ISO/IEC 14496-15), with the profile,
+/// level, chroma format and bit depths read from the SPS.
+fn hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
+    let info = SpsInfo::parse(sps)?;
+    let mut record = vec![1];
+    record.extend_from_slice(&info.profile_tier_level);
+    record.extend_from_slice(&[
+        0xF0,
+        0x00, // min_spatial_segmentation_idc = 0
+        0xFC, // parallelismType = 0
+        0xFC | info.chroma_format,
+        0xF8 | info.luma_depth_minus8,
+        0xF8 | info.chroma_depth_minus8,
+        0x00,
+        0x00, // avgFrameRate unknown
+        (info.sub_layers << 3) | (u8::from(info.temporal_nesting) << 2) | 3,
+        3, // numOfArrays
+    ]);
+    for (kind, nal) in [(32u8, vps), (33, sps), (34, pps)] {
+        record.push(0x80 | kind); // array_completeness = 1
+        record.extend_from_slice(&[0, 1]);
+        record.extend_from_slice(&u16::try_from(nal.len()).ok()?.to_be_bytes());
+        record.extend_from_slice(nal);
+    }
+    Some(record)
+}
+
+/// What the hvcC record needs from an HEVC SPS.
+#[derive(Debug, PartialEq)]
+struct SpsInfo {
+    /// general_profile_space .. general_level_idc (12 bytes).
+    profile_tier_level: [u8; 12],
+    sub_layers: u8,
+    temporal_nesting: bool,
+    chroma_format: u8,
+    luma_depth_minus8: u8,
+    chroma_depth_minus8: u8,
+}
+
+impl SpsInfo {
+    fn parse(nal: &[u8]) -> Option<Self> {
+        let rbsp = unescape(nal.get(2..)?);
+        let mut bits = Bits::new(&rbsp);
+        bits.read(4)?; // sps_video_parameter_set_id
+        let max_sub_layers_minus1 = bits.read(3)? as u8;
+        let temporal_nesting = bits.read(1)? == 1;
+        let mut profile_tier_level = [0u8; 12];
+        for byte in &mut profile_tier_level {
+            *byte = bits.read(8)? as u8;
+        }
+        let mut present = Vec::new();
+        for _ in 0..max_sub_layers_minus1 {
+            present.push((bits.read(1)? == 1, bits.read(1)? == 1));
+        }
+        if max_sub_layers_minus1 > 0 {
+            for _ in max_sub_layers_minus1..8 {
+                bits.read(2)?;
+            }
+        }
+        for (profile, level) in present {
+            if profile {
+                bits.skip(88)?;
+            }
+            if level {
+                bits.skip(8)?;
+            }
+        }
+        bits.ue()?; // sps_seq_parameter_set_id
+        let chroma_format = bits.ue()?;
+        if chroma_format == 3 {
+            bits.read(1)?;
+        }
+        bits.ue()?; // pic_width_in_luma_samples
+        bits.ue()?; // pic_height_in_luma_samples
+        if bits.read(1)? == 1 {
+            for _ in 0..4 {
+                bits.ue()?; // conformance window offsets
+            }
+        }
+        let luma_depth_minus8 = bits.ue()?;
+        let chroma_depth_minus8 = bits.ue()?;
+        Some(Self {
+            profile_tier_level,
+            sub_layers: max_sub_layers_minus1 + 1,
+            temporal_nesting,
+            chroma_format: u8::try_from(chroma_format).ok().filter(|c| *c <= 3)?,
+            luma_depth_minus8: u8::try_from(luma_depth_minus8).ok().filter(|d| *d <= 7)?,
+            chroma_depth_minus8: u8::try_from(chroma_depth_minus8).ok().filter(|d| *d <= 7)?,
+        })
+    }
+}
+
+/// Removes emulation prevention bytes (`00 00 03` -> `00 00`).
+fn unescape(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut zeros = 0;
+    for &byte in data {
+        if zeros >= 2 && byte == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+        out.push(byte);
+    }
+    out
+}
+
+/// Big-endian bit reader with Exp-Golomb codes.
+struct Bits<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Bits<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, at: 0 }
+    }
+
+    fn read(&mut self, n: u32) -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..n {
+            let byte = *self.data.get(self.at / 8)?;
+            value = (value << 1) | u32::from((byte >> (7 - self.at % 8)) & 1);
+            self.at += 1;
+        }
+        Some(value)
+    }
+
+    fn skip(&mut self, n: usize) -> Option<()> {
+        self.at += n;
+        (self.at <= self.data.len() * 8).then_some(())
+    }
+
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.read(1)? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        Some((1u32 << zeros) - 1 + self.read(zeros)?)
     }
 }
 
@@ -447,10 +646,10 @@ mod tests {
             data.extend_from_slice(&[0, 0, 0, 1]);
             data.extend_from_slice(nal);
         }
-        let unit = AnnexB::parse(&data).unwrap();
+        let unit = AnnexB::parse(&data, false).unwrap();
         assert!(unit.keyframe);
         assert_eq!(
-            unit.avcc.unwrap(),
+            unit.config.unwrap(),
             [
                 &[1, 0x64, 0x00, 0x1F, 0xFF, 0xE1, 0, 5][..],
                 &sps,
@@ -465,9 +664,9 @@ mod tests {
 
     #[test]
     fn inter_frames_have_no_record_and_are_not_keyframes() {
-        let unit = AnnexB::parse(&[0, 0, 1, 0x41, 0x9A, 0, 0, 1, 0x41, 0x9B]).unwrap();
+        let unit = AnnexB::parse(&[0, 0, 1, 0x41, 0x9A, 0, 0, 1, 0x41, 0x9B], false).unwrap();
         assert!(!unit.keyframe);
-        assert_eq!(unit.avcc, None);
+        assert_eq!(unit.config, None);
         assert_eq!(unit.body, [0, 0, 0, 2, 0x41, 0x9A, 0, 0, 0, 2, 0x41, 0x9B]);
     }
 
@@ -486,15 +685,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn encoder_sends_a_header_then_a_keyframe_and_drains_on_drop() {
+    /// Encodes ten frames and returns the packets, or `None` when this
+    /// machine has no such encoder.
+    fn encode_ten(kind: EncoderKind) -> Option<(Option<bool>, Vec<MediaPacket>)> {
         let packets = Arc::new(Mutex::new(Vec::new()));
         let sink_packets = packets.clone();
+        let cfg = VideoEncoderConfig { kind, ..config() };
         let encoder = VideoEncoder::new(
-            &config(),
+            &cfg,
             Box::new(move |p| sink_packets.lock().unwrap().push(p)),
         )
-        .unwrap();
+        .ok()?;
         let frame = PixelBufferMut::new(
             320,
             180,
@@ -513,8 +714,13 @@ mod tests {
                 std::thread::yield_now();
             }
         }
+        let hardware = encoder.hardware();
         drop(encoder);
-        let packets = packets.lock().unwrap();
+        let packets = std::mem::take(&mut *packets.lock().unwrap());
+        Some((hardware, packets))
+    }
+
+    fn assert_header_then_keyframe(packets: &[MediaPacket]) {
         assert!(packets[0].header, "first packet is the sequence header");
         assert!(packets[1].keyframe && !packets[1].header);
         assert_eq!(packets[1].ts_ms, 1000);
@@ -522,11 +728,71 @@ mod tests {
     }
 
     #[test]
-    fn hevc_reports_a_clear_error() {
-        let cfg = VideoEncoderConfig {
-            kind: EncoderKind::HevcHardware,
-            ..config()
+    fn encoder_sends_a_header_then_a_keyframe_and_drains_on_drop() {
+        let (hardware, packets) = encode_ten(EncoderKind::H264Software).expect("software H.264");
+        assert_eq!(hardware, Some(false));
+        assert_header_then_keyframe(&packets);
+    }
+
+    #[test]
+    fn hevc_sends_an_hvcc_header_then_a_keyframe() {
+        let Some((_, packets)) = encode_ten(EncoderKind::HevcHardware) else {
+            return; // Neither a hardware HEVC encoder nor the HEVC extension.
         };
-        assert!(VideoEncoder::new(&cfg, Box::new(|_| {})).is_err());
+        assert_header_then_keyframe(&packets);
+        // Enhanced RTMP: FourCC `hvc1` right after the first byte.
+        assert_eq!(&packets[0].data[1..5], b"hvc1");
+        assert_eq!(&packets[1].data[1..5], b"hvc1");
+    }
+
+    #[test]
+    fn hvcc_reads_profile_level_and_format_from_the_sps() {
+        // SPS of a 320x180 Main 4:2:0 8-bit stream (level 2.1), as encoded by MF.
+        let sps = [
+            0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x03, 0x00, 0x3F, 0xA0, 0x0A, 0x08, 0x02, 0xD1, 0x65, 0x95, 0x9A, 0x49, 0x32,
+            0xBC, 0x04, 0x04, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0x78, 0x20,
+        ];
+        let info = SpsInfo::parse(&sps).unwrap();
+        assert_eq!(
+            info,
+            SpsInfo {
+                profile_tier_level: [0x01, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0x3F],
+                sub_layers: 1,
+                temporal_nesting: true,
+                chroma_format: 1,
+                luma_depth_minus8: 0,
+                chroma_depth_minus8: 0,
+            }
+        );
+        let record = hvcc(&[0x40, 0x01, 0x0C], &sps, &[0x44, 0x01, 0xC1]).unwrap();
+        assert_eq!(
+            &record[..13],
+            &[1, 0x01, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0x3F]
+        );
+        assert_eq!(record[16], 0xFD, "4:2:0");
+        assert_eq!(
+            record[21], 0x0F,
+            "one temporal layer, nested, 4-byte lengths"
+        );
+        assert_eq!(record[22], 3);
+        assert_eq!(&record[23..28], &[0xA0, 0, 1, 0, 3]);
+    }
+
+    #[test]
+    fn hevc_idr_is_a_keyframe_and_parameter_sets_leave_the_body() {
+        let mut data = Vec::new();
+        for nal in [
+            &[0x46u8, 0x01, 0x50][..],
+            &[0x40, 0x01, 0x0C],
+            &[0x26, 0x01, 0xAF],
+        ] {
+            data.extend_from_slice(&[0, 0, 0, 1]);
+            data.extend_from_slice(nal);
+        }
+        let unit = AnnexB::parse(&data, true).unwrap();
+        assert!(unit.keyframe);
+        assert_eq!(unit.config, None, "no SPS/PPS, no record");
+        assert_eq!(unit.body, [0, 0, 0, 3, 0x26, 0x01, 0xAF]);
     }
 }

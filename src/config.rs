@@ -254,6 +254,16 @@ impl EncoderKind {
     pub const ALL: [EncoderKind; 3] =
         [EncoderKind::H264Hardware, EncoderKind::H264Software, EncoderKind::HevcHardware];
 
+    #[cfg(windows)]
+    pub fn label(self) -> &'static str {
+        match self {
+            EncoderKind::H264Hardware => "Media Foundation H.264 (hardware)",
+            EncoderKind::H264Software => "Media Foundation H.264 (software)",
+            EncoderKind::HevcHardware => "Media Foundation HEVC (hardware, Enhanced RTMP)",
+        }
+    }
+
+    #[cfg(not(windows))]
     pub fn label(self) -> &'static str {
         match self {
             EncoderKind::H264Hardware => "Apple VT H.264 (hardware)",
