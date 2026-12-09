@@ -1,11 +1,13 @@
 //! Scene compositor on the CPU. It resolves the scene into layers (solid colors
 //! and live frames with crop, "contain" fit and opacity), blends them into an RGB
 //! canvas at the target size and writes NV12 for the encoder or the preview.
-//! Image files are decoded with WIC off the render thread.
-//! TODO(windows): text, chat, masks, shadows; Direct3D 11 for speed.
+//! Image files are decoded with WIC off the render thread; text and countdowns
+//! are drawn with DirectWrite.
+//! TODO(windows): chat, masks, shadows; Direct3D 11 for speed.
 
 use crate::config::{
-    ChatHighlight, ChatMessage, Countdown, Scene, SourceKind, TwitchAlert, contain,
+    ChatHighlight, ChatMessage, Countdown, CountdownFont, CountdownStyle, CountdownWeight, Scene,
+    SourceKind, TwitchAlert, contain,
 };
 use crate::engine::gpu::Renderer;
 use crate::engine::sys::{BufferPool, ColorMatrix, PixelBuffer};
@@ -54,6 +56,15 @@ struct ImageCache {
     images: HashMap<u64, CachedImage>,
     /// Grows each time a background load finishes.
     loaded_seq: u64,
+}
+
+/// A drawn text card and what it was drawn from.
+struct TextCard {
+    text: String,
+    font: platform::text::Font,
+    rgb: u32,
+    backdrop: Option<platform::text::Backdrop>,
+    raster: Option<Arc<Raster>>,
 }
 
 /// A resolved layer: content plus its rectangle in canvas coordinates.
@@ -117,6 +128,8 @@ pub struct Compositor {
     cache: Rc<RefCell<ImageCache>>,
     /// `loaded_seq` of the cache when this compositor last composed.
     seen_loaded_seq: u64,
+    /// Text and countdown cards by source id, redrawn only when they change.
+    texts: HashMap<u64, TextCard>,
 }
 
 impl Compositor {
@@ -131,6 +144,7 @@ impl Compositor {
             rgb: Vec::new(),
             cache: Rc::default(),
             seen_loaded_seq: 0,
+            texts: HashMap::new(),
         }
     }
 
@@ -172,6 +186,7 @@ impl Compositor {
             .borrow_mut()
             .images
             .retain(|id, _| keep.get(id) == Some(&true));
+        self.texts.retain(|id, _| keep.get(id) == Some(&true));
         self.sizes_changed |= self.native_sizes.len() != previous;
     }
 
@@ -197,7 +212,7 @@ impl Compositor {
     pub fn compose_at(
         &mut self,
         scene: &Scene,
-        _now_ms: u64,
+        now_ms: u64,
         mut frame_for: impl FnMut(usize) -> Option<SourceFrame>,
     ) -> Vec<Layer> {
         self.chat_rect = None;
@@ -230,7 +245,22 @@ impl Compositor {
                     self.seen_loaded_seq = self.cache.borrow().loaded_seq;
                     image.map(Content::Raster)
                 }
-                // TODO(windows): text, countdowns, chat and alerts.
+                SourceKind::Text { text, size, rgb } => self
+                    .text_card(source.id, text, text_font(*size), *rgb, None)
+                    .map(Content::Raster),
+                SourceKind::Countdown(countdown) => {
+                    let style = &countdown.style;
+                    let text = countdown.display_text(now_ms);
+                    self.text_card(
+                        source.id,
+                        &text,
+                        countdown_font(style),
+                        style.rgb,
+                        backdrop(style),
+                    )
+                    .map(Content::Raster)
+                }
+                // TODO(windows): chat and alerts.
                 _ => None,
             };
             let Some(content) = content else { continue };
@@ -256,6 +286,46 @@ impl Compositor {
             });
         }
         layers
+    }
+
+    /// The card of a text source, drawn again only when its text or style changes.
+    fn text_card(
+        &mut self,
+        id: u64,
+        text: &str,
+        font: platform::text::Font,
+        rgb: u32,
+        backdrop: Option<platform::text::Backdrop>,
+    ) -> Option<Arc<Raster>> {
+        if let Some(card) = self.texts.get(&id).filter(|card| {
+            card.text == text && card.font == font && card.rgb == rgb && card.backdrop == backdrop
+        }) {
+            return card.raster.clone();
+        }
+        let raster = match platform::text::render(text, &font, rgb, backdrop.as_ref()) {
+            Ok(image) => Some(Arc::new(Raster {
+                width: image.width as usize,
+                height: image.height as usize,
+                data: image.data,
+            })),
+            Err(e) => {
+                if !text.is_empty() {
+                    log::warn!("Could not draw a text source: {e}");
+                }
+                None
+            }
+        };
+        self.texts.insert(
+            id,
+            TextCard {
+                text: text.to_owned(),
+                font,
+                rgb,
+                backdrop,
+                raster: raster.clone(),
+            },
+        );
+        raster
     }
 
     /// The image of a file source: loaded in the background the first time,
@@ -480,9 +550,55 @@ pub fn image_size(path: &str) -> Option<(f32, f32)> {
     platform::wic::size(path).map(|(w, h)| (w as f32, h as f32))
 }
 
-/// Box size of a countdown. TODO(windows): DirectWrite text measuring.
-pub fn countdown_size(_countdown: &Countdown) -> Option<(f32, f32)> {
-    None
+/// Font of a text source: bold system font, like on macOS.
+fn text_font(size: f32) -> platform::text::Font {
+    platform::text::Font {
+        family: "Segoe UI".into(),
+        weight: 700,
+        size: size.clamp(4.0, 2000.0),
+    }
+}
+
+/// Font of a countdown. Segoe UI and Consolas have tabular digits.
+fn countdown_font(style: &CountdownStyle) -> platform::text::Font {
+    let family = match style.font {
+        CountdownFont::System | CountdownFont::Rounded => "Segoe UI",
+        CountdownFont::Serif => "Cambria",
+        CountdownFont::Mono => "Consolas",
+    };
+    let weight = match style.weight {
+        CountdownWeight::Regular => 400,
+        CountdownWeight::Semibold => 600,
+        CountdownWeight::Bold => 700,
+        CountdownWeight::Black => 900,
+    };
+    platform::text::Font {
+        family: family.into(),
+        weight,
+        size: style.size.clamp(4.0, 2000.0),
+    }
+}
+
+/// Rounded box behind a countdown, if it has one.
+fn backdrop(style: &CountdownStyle) -> Option<platform::text::Backdrop> {
+    style.background.then(|| platform::text::Backdrop {
+        rgb: style.bg_rgb,
+        opacity: style.bg_opacity.clamp(0.0, 1.0),
+        radius: style.bg_radius,
+        padding: style.bg_padding,
+    })
+}
+
+/// Box size of a countdown: that of its widest text (full duration or final
+/// text), in canvas pixels.
+pub fn countdown_size(countdown: &Countdown) -> Option<(f32, f32)> {
+    let (font, backdrop) = (countdown_font(&countdown.style), backdrop(&countdown.style));
+    countdown
+        .layout_texts()
+        .iter()
+        .filter_map(|text| platform::text::measure(text, &font, backdrop.as_ref()))
+        .map(|(w, h)| (w as f32, h as f32))
+        .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
 }
 
 /// Converts a frame to tightly packed BGRA (alpha 255), for painting it in the UI.
@@ -934,6 +1050,67 @@ mod tests {
         let out = comp.render(&layers, Target::Program).unwrap();
         assert_eq!(luma_at(&out, 32, 16), 235);
         assert_eq!(luma_at(&out, 2, 16), 16);
+    }
+
+    #[test]
+    fn text_source_is_drawn_once_and_contained() {
+        let mut comp = compositor(200, 100);
+        let mut scene = Scene::new("s");
+        let kind = SourceKind::Text {
+            text: "Hola".into(),
+            size: 40.0,
+            rgb: 0xFFFFFF,
+        };
+        let mut source = Source::new("title", kind, (200, 100));
+        source.set_rect((0.0, 0.0, 200.0, 100.0));
+        scene.sources.push(source);
+        let id = scene.sources[0].id;
+        let layers = comp.compose_at(&scene, 0, |_| None);
+        assert_eq!(layers.len(), 1);
+        let (w, h) = *comp.native_sizes.get(&id).unwrap();
+        assert!(w > 40.0 && h >= 40.0, "{w}x{h}");
+        let Content::Raster(first) = &layers[0].content else {
+            panic!("text is a raster")
+        };
+        // Same text: the same card, not drawn again.
+        let again = comp.compose_at(&scene, 0, |_| None);
+        let Content::Raster(second) = &again[0].content else {
+            panic!("text is a raster")
+        };
+        assert!(Arc::ptr_eq(first, second));
+        // White text shows up on the black canvas somewhere in the box.
+        let out = comp.render(&layers, Target::Program).unwrap();
+        let lit = (0..200).any(|x| (0..100).any(|y| luma_at(&out, x, y) > 200));
+        assert!(lit);
+        // Removing the source forgets its card.
+        comp.retain_sources(&HashMap::new(), None);
+        assert!(comp.texts.is_empty());
+    }
+
+    #[test]
+    fn countdown_box_fits_its_widest_text_and_background() {
+        let mut countdown = Countdown::default();
+        countdown.duration_secs = 300;
+        countdown.style.background = false;
+        let (w, h) = countdown_size(&countdown).unwrap();
+        assert!(w > 0.0 && h > 0.0);
+        countdown.style.background = true;
+        let pad = countdown.style.bg_padding * 2.0;
+        assert_eq!(countdown_size(&countdown), Some((w + pad, h + pad)));
+        countdown.style.end_text = "We are live now!".into();
+        let (wide, _) = countdown_size(&countdown).unwrap();
+        assert!(wide > w + pad, "{wide}");
+        // The drawn card matches the measured box.
+        let mut comp = compositor(1920, 1080);
+        let mut scene = Scene::new("s");
+        scene.sources.push(Source::new(
+            "clock",
+            SourceKind::Countdown(countdown.clone()),
+            (1920, 1080),
+        ));
+        let id = scene.sources[0].id;
+        assert_eq!(comp.compose_at(&scene, 0, |_| None).len(), 1);
+        assert_eq!(comp.native_sizes.get(&id), Some(&(w + pad, h + pad)));
     }
 
     #[test]

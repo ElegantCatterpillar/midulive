@@ -12,6 +12,7 @@ name = "platform_windows"
 [dependencies]
 log = "0.4.35"
 windows-core = "0.62"
+windows-numerics = "0.3"
 windows = { version = "0.62", features = [
     "Foundation",
     "Graphics",
@@ -19,7 +20,10 @@ windows = { version = "0.62", features = [
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
     "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
+    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
