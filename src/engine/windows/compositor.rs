@@ -6,8 +6,8 @@
 //! TODO(windows): chat, masks, shadows; Direct3D 11 for speed.
 
 use crate::config::{
-    ChatHighlight, ChatMessage, Countdown, CountdownFont, CountdownStyle, CountdownWeight, Scene,
-    SourceKind, TwitchAlert, contain,
+    ChatHighlight, ChatMessage, Countdown, CountdownFont, CountdownStyle, CountdownWeight, Mask,
+    Scene, SourceKind, TwitchAlert, contain,
 };
 use crate::engine::gpu::Renderer;
 use crate::engine::sys::{BufferPool, ColorMatrix, PixelBuffer};
@@ -78,6 +78,25 @@ pub struct Layer {
     opacity: f32,
     /// Visible part of the frame, normalized (u0, v0, u1, v1).
     region: [f32; 4],
+    fx: Fx,
+}
+
+/// Rounded box centered on its layer, in canvas pixels, with an inner border.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shape {
+    w: f32,
+    h: f32,
+    radius: f32,
+    border: f32,
+    border_rgb: u32,
+}
+
+/// Effects of a layer: clipped to `shape`, or, with `shadow` (blur, alpha),
+/// drawn as the soft shadow of that shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Fx {
+    shape: Option<Shape>,
+    shadow: Option<(f32, f32)>,
 }
 
 const FULL_REGION: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
@@ -232,6 +251,7 @@ impl Compositor {
                         h: source.h,
                         opacity: source.opacity,
                         region: FULL_REGION,
+                        fx: Fx::default(),
                     });
                     continue;
                 }
@@ -275,6 +295,47 @@ impl Compositor {
             // The uncropped size is the reference for the crop.
             self.note_size(source.id, (iw, ih));
             let ((x, y, w, h), _) = contain(source.rect(), source.crop.visible((iw, ih)));
+            let region = source.crop.uv((iw, ih));
+            // Same mask, border and shadow as the macOS shader.
+            let effects = &source.effects;
+            let radius = match effects.mask {
+                Mask::None => 0.0,
+                Mask::Rounded => effects.radius.max(0.0),
+                Mask::Circle => 1.0e6,
+            };
+            let border = effects.border_width.clamp(0.0, w.min(h) / 2.0);
+            // A circle is a real circle, centered on the image (not a capsule).
+            let (shape_w, shape_h) = if effects.mask == Mask::Circle {
+                (w.min(h), w.min(h))
+            } else {
+                (w, h)
+            };
+            let shape = Shape {
+                w: shape_w,
+                h: shape_h,
+                radius,
+                border,
+                border_rgb: effects.border_rgb,
+            };
+            if effects.shadow {
+                let blur = (w.min(h) * 0.05).clamp(6.0, 48.0);
+                let dy = blur * 0.45;
+                // Enlarged so the blur fits.
+                layers.push(Layer {
+                    content: Content::Color(0),
+                    x: x - blur * 1.5,
+                    y: y - blur * 1.5 + dy,
+                    w: w + blur * 3.0,
+                    h: h + blur * 3.0,
+                    opacity: source.opacity,
+                    region,
+                    fx: Fx {
+                        shape: Some(shape),
+                        shadow: Some((blur, 0.5)),
+                    },
+                });
+            }
+            let shaped = effects.mask != Mask::None || border > 0.0;
             layers.push(Layer {
                 content,
                 x,
@@ -282,7 +343,11 @@ impl Compositor {
                 w,
                 h,
                 opacity: source.opacity,
-                region: source.crop.uv((iw, ih)),
+                region,
+                fx: Fx {
+                    shape: shaped.then_some(shape),
+                    shadow: None,
+                },
             });
         }
         layers
@@ -528,6 +593,7 @@ impl Compositor {
             h,
             opacity,
             region: FULL_REGION,
+            fx: Fx::default(),
         }
     }
 
@@ -708,7 +774,8 @@ fn draw(
             .rev()
             .find_map(|(i, l)| match l.content {
                 Content::Color(c)
-                    if l.opacity >= 1.0
+                    if l.fx.shape.is_none()
+                        && l.opacity >= 1.0
                         && l.x <= 0.0
                         && l.y <= 0.0
                         && l.x + l.w >= cw
@@ -739,6 +806,10 @@ fn draw(
         let y0 = (ly.round().max(0.0) as usize).min(th);
         let y1 = ((ly + lh).round().max(0.0) as usize).min(th);
         if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
+        if let Some(shape) = layer.fx.shape {
+            draw_shaped(rgb, tw, (x0, x1, y0, y1), (sx, sy), layer, shape, alpha);
             continue;
         }
         let blend = |dst: &mut [u8], src: [u8; 3]| {
@@ -803,6 +874,110 @@ fn draw(
             }
         }
     }
+}
+
+/// Slow path of `draw` for a layer with a shape: per pixel, the source is
+/// clipped to the rounded box, gets its border, or becomes its soft shadow.
+/// Mirrors the macOS shader; `alpha` is the layer opacity in 0..=256.
+fn draw_shaped(
+    rgb: &mut [u8],
+    tw: usize,
+    (x0, x1, y0, y1): (usize, usize, usize, usize),
+    (sx, sy): (f32, f32),
+    layer: &Layer,
+    shape: Shape,
+    alpha: u32,
+) {
+    let k = alpha as f32 / 256.0;
+    let (lx, ly, lw, lh) = (layer.x * sx, layer.y * sy, layer.w * sx, layer.h * sy);
+    let (cx, cy) = (layer.x + layer.w / 2.0, layer.y + layer.h / 2.0);
+    let half = (shape.w / 2.0, shape.h / 2.0);
+    let border_rgb = unpack(shape.border_rgb);
+    let [u0, v0, u1, v1] = layer.region;
+    let frame = match &layer.content {
+        Content::Frame(frame) => frame.lock_read().map(|lock| (frame, lock)),
+        _ => None,
+    };
+    let sampler = frame.as_ref().and_then(|(f, lock)| Sampler::new(f, lock));
+    if matches!(layer.content, Content::Frame(_)) && sampler.is_none() {
+        return;
+    }
+    for y in y0..y1 {
+        // Distances in canvas pixels, from the center of the layer.
+        let py = (y as f32 + 0.5) / sy - cy;
+        for x in x0..x1 {
+            let px = (x as f32 + 0.5) / sx - cx;
+            let d = rounded_box((px, py), half, shape.radius);
+            // Premultiplied source color and alpha, in 0..=1.
+            let (src, a) = match &layer.content {
+                Content::Color(c) => (unpack(*c), 1.0),
+                Content::Frame(frame) => {
+                    let Some(sampler) = &sampler else { return };
+                    let (iw, ih) = (frame.width(), frame.height());
+                    let [r, g, b] =
+                        sampler.rgb(pick(x, lx, lw, u0, u1, iw), pick(y, ly, lh, v0, v1, ih));
+                    (unpack(u32::from_be_bytes([0, r, g, b])), 1.0)
+                }
+                Content::Raster(raster) => {
+                    let (iw, ih) = (raster.width, raster.height);
+                    if iw == 0 || ih == 0 {
+                        return;
+                    }
+                    let i = (pick(y, ly, lh, v0, v1, ih) * iw + pick(x, lx, lw, u0, u1, iw)) * 4;
+                    let [b, g, r, a] = raster.data[i..i + 4] else {
+                        continue;
+                    };
+                    (unpack(u32::from_be_bytes([0, r, g, b])), a as f32 / 255.0)
+                }
+            };
+            let (src, a) = match layer.fx.shadow {
+                Some((blur, strength)) => {
+                    let cover = (1.0 - smoothstep(-blur, blur, d)) * strength;
+                    (src.map(|c| c * cover), a * cover)
+                }
+                None if shape.border > 0.0 => {
+                    let outer = (0.5 - d).clamp(0.0, 1.0);
+                    let inner = (0.5 - (d + shape.border)).clamp(0.0, 1.0);
+                    let ring = outer - inner;
+                    let mut out = src;
+                    for (o, b) in out.iter_mut().zip(border_rgb) {
+                        *o = *o * inner + b * ring;
+                    }
+                    (out, a * inner + ring)
+                }
+                None => {
+                    let outer = (0.5 - d).clamp(0.0, 1.0);
+                    (src.map(|c| c * outer), a * outer)
+                }
+            };
+            if a <= 0.0 {
+                continue;
+            }
+            let keep = 1.0 - a * k;
+            let p = &mut rgb[(y * tw + x) * 3..][..3];
+            for (dst, s) in p.iter_mut().zip(src) {
+                *dst = q8(s * k * 255.0 + *dst as f32 * keep);
+            }
+        }
+    }
+}
+
+/// `0xRRGGBB` as [r, g, b] in 0..=1.
+fn unpack(rgb: u32) -> [f32; 3] {
+    [16, 8, 0].map(|shift| ((rgb >> shift) & 0xFF) as f32 / 255.0)
+}
+
+/// Signed distance from `p` to a box of half size `half` with corner radius `r`.
+fn rounded_box((px, py): (f32, f32), (hw, hh): (f32, f32), r: f32) -> f32 {
+    let r = r.clamp(0.0, hw.min(hh));
+    let (qx, qy) = (px.abs() - hw + r, py.abs() - hh + r);
+    let outside = qx.max(0.0).hypot(qy.max(0.0));
+    outside + qx.max(qy).min(0.0) - r
+}
+
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Nearest source pixel for destination pixel `d` of a layer spanning
@@ -941,6 +1116,85 @@ mod tests {
         let out = comp.render(&layers, Target::Program).unwrap();
         assert_eq!(luma_at(&out, 0, 0), 235);
         assert_eq!(luma_at(&out, 63, 31), 235);
+    }
+
+    /// A white 64x64 screen source filling a 64x64 canvas, with `effects`.
+    fn screen_with(effects: crate::config::Effects) -> (Compositor, Scene) {
+        let comp = compositor(64, 64);
+        let mut scene = Scene::new("s");
+        let mut source = Source::new(
+            "screen",
+            SourceKind::Display {
+                display_id: 1,
+                show_cursor: false,
+                uuid: None,
+            },
+            (64, 64),
+        );
+        source.set_rect((0.0, 0.0, 64.0, 64.0));
+        source.effects = effects;
+        scene.sources.push(source);
+        (comp, scene)
+    }
+
+    fn white_frame(size: u32) -> impl FnMut(usize) -> Option<SourceFrame> {
+        move |_| {
+            Some(SourceFrame {
+                frame: bgra(size, size, 255, 255, 255),
+                person: None,
+            })
+        }
+    }
+
+    #[test]
+    fn circle_mask_clears_the_corners() {
+        let (mut comp, scene) = screen_with(crate::config::Effects {
+            mask: Mask::Circle,
+            ..Default::default()
+        });
+        let layers = comp.compose_at(&scene, 0, white_frame(64));
+        let out = comp.render(&layers, Target::Program).unwrap();
+        assert_eq!(luma_at(&out, 32, 32), 235);
+        assert_eq!(luma_at(&out, 32, 1), 235);
+        for (x, y) in [(1, 1), (62, 1), (1, 62), (62, 62)] {
+            assert_eq!(luma_at(&out, x, y), 16, "corner {x},{y}");
+        }
+    }
+
+    #[test]
+    fn border_draws_its_color_inside_the_edge() {
+        let (mut comp, scene) = screen_with(crate::config::Effects {
+            border_width: 4.0,
+            border_rgb: 0xFF0000,
+            ..Default::default()
+        });
+        let layers = comp.compose_at(&scene, 0, white_frame(64));
+        let out = comp.render(&layers, Target::Program).unwrap();
+        // Red in BT.709 video range has luma 16 + 219 * 0.2126 = 63.
+        assert_eq!(luma_at(&out, 1, 32), 63);
+        assert_eq!(luma_at(&out, 32, 62), 63);
+        assert_eq!(luma_at(&out, 32, 32), 235);
+    }
+
+    #[test]
+    fn shadow_darkens_around_the_source_only() {
+        let (mut comp, mut scene) = screen_with(crate::config::Effects {
+            shadow: true,
+            ..Default::default()
+        });
+        scene.sources[0].set_rect((16.0, 16.0, 32.0, 32.0));
+        let mut background = Source::new("bg", SourceKind::Color { rgb: 0xFFFFFF }, (64, 64));
+        background.set_rect((0.0, 0.0, 64.0, 64.0));
+        scene.sources.insert(0, background);
+        let layers = comp.compose_at(&scene, 0, white_frame(32));
+        assert_eq!(layers.len(), 3);
+        let out = comp.render(&layers, Target::Program).unwrap();
+        // Just below the source the shadow shows; far away it fades out.
+        let below = luma_at(&out, 32, 50);
+        assert!((120..220).contains(&below), "below was {below}");
+        assert!(luma_at(&out, 32, 50) < luma_at(&out, 32, 13));
+        assert_eq!(luma_at(&out, 1, 1), 235);
+        assert_eq!(luma_at(&out, 32, 32), 235);
     }
 
     #[test]
@@ -1151,6 +1405,7 @@ mod tests {
             h: 16.0,
             opacity: 1.0,
             region: FULL_REGION,
+            fx: Fx::default(),
         };
         let out = comp.render(&[layer.clone()], Target::Program).unwrap();
         let y = luma_at(&out, 8, 8);
