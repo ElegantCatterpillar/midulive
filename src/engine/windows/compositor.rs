@@ -1,14 +1,17 @@
-//! Scene compositor on the CPU. It resolves the scene into layers (solid colors
-//! and live frames with crop, "contain" fit and opacity), blends them into an RGB
-//! canvas at the target size and writes NV12 for the encoder or the preview.
+//! Scene compositor. It resolves the scene into layers (solid colors and live
+//! frames with crop, "contain" fit and opacity), blends them into a canvas at
+//! the target size and writes NV12 for the encoder or the preview. It draws
+//! with Direct3D 11 (see `compose_gpu`) and falls back to the CPU path here,
+//! which the GPU mirrors pixel for pixel.
 //! Image files are decoded with WIC off the render thread; text and countdowns
 //! are drawn with DirectWrite, like the chat highlight card (see `chat`).
-//! TODO(windows): Direct3D 11 for speed.
 
 #[path = "chat.rs"]
 mod chat;
 #[path = "chat_feed.rs"]
 mod chat_feed;
+#[path = "compose_gpu.rs"]
+mod compose_gpu;
 #[path = "twitch_alerts.rs"]
 mod twitch_alerts;
 
@@ -181,6 +184,8 @@ pub struct Compositor {
     twitch_layers: Vec<Layer>,
     /// Only test alerts among them: they go to the preview, not the stream.
     twitch_preview_only: bool,
+    /// Direct3D 11 path; `None` draws on the CPU.
+    gpu: Option<compose_gpu::GpuState>,
 }
 
 struct ChatCard {
@@ -215,6 +220,7 @@ impl Compositor {
             alerts: HashMap::new(),
             twitch_layers: Vec::new(),
             twitch_preview_only: false,
+            gpu: platform::d3d::shared().map(compose_gpu::GpuState::new),
         }
     }
 
@@ -747,9 +753,29 @@ impl Compositor {
             *pool = BufferPool::new(w, h, format, matrix);
         }
         let mut out = pool.as_ref()?.next_mut()?;
+        let canvas = (self.canvas.0 as f32, self.canvas.1 as f32);
+        let video_range = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        if let Some(gpu) = &mut self.gpu {
+            let preview = matches!(target, Target::Preview(..));
+            let bt601 = matrix == ColorMatrix::Bt601;
+            let drawn = gpu.render(
+                canvas,
+                first,
+                second,
+                opacity,
+                preview,
+                &mut out,
+                bt601,
+                video_range,
+            );
+            if drawn.is_some() {
+                return Some(out.into_shared());
+            }
+            log::warn!("Direct3D 11 render failed; compositing on the CPU from now on");
+            self.gpu = None;
+        }
         let (tw, th) = (w as usize, h as usize);
         self.rgb.resize(tw * th * 3, 0);
-        let canvas = (self.canvas.0 as f32, self.canvas.1 as f32);
         draw(&mut self.rgb, tw, th, canvas, first, 1.0, true);
         match second {
             Some(second) => draw(&mut self.rgb, tw, th, canvas, second, opacity, false),
@@ -763,7 +789,6 @@ impl Compositor {
         }
         {
             let mut lock = out.lock()?;
-            let video_range = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
             write_luma(
                 &self.rgb,
                 tw,
@@ -1009,25 +1034,7 @@ fn draw(
     let (cw, ch) = canvas;
     let mut layers = layers;
     if clear {
-        // An opaque color covering the whole canvas hides everything below it.
-        let background = layers
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(i, l)| match l.content {
-                Content::Color(c)
-                    if l.fx.shape.is_none()
-                        && l.opacity >= 1.0
-                        && l.x <= 0.0
-                        && l.y <= 0.0
-                        && l.x + l.w >= cw
-                        && l.y + l.h >= ch =>
-                {
-                    Some((i + 1, c))
-                }
-                _ => None,
-            });
-        let (first, color) = background.unwrap_or((0, 0));
+        let (first, color) = background(layers, canvas);
         let fill = [(color >> 16) as u8, (color >> 8) as u8, color as u8];
         rgb.as_chunks_mut::<3>()
             .0
@@ -1116,6 +1123,29 @@ fn draw(
             }
         }
     }
+}
+
+/// Where drawing starts and the color below: an opaque color covering the whole
+/// canvas hides everything under it. Without one, all layers over black.
+fn background(layers: &[Layer], (cw, ch): (f32, f32)) -> (usize, u32) {
+    layers
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, l)| match l.content {
+            Content::Color(c)
+                if l.fx.shape.is_none()
+                    && l.opacity >= 1.0
+                    && l.x <= 0.0
+                    && l.y <= 0.0
+                    && l.x + l.w >= cw
+                    && l.y + l.h >= ch =>
+            {
+                Some((i + 1, c))
+            }
+            _ => None,
+        })
+        .unwrap_or((0, 0))
 }
 
 /// Slow path of `draw` for a layer with a shape: per pixel, the source is
@@ -1331,6 +1361,138 @@ mod tests {
         let mut comp = Compositor::new(MetalResources::prepare().unwrap());
         comp.set_canvas(w, h);
         comp
+    }
+
+    /// NV12 frame with a gradient in every plane.
+    fn nv12_gradient(w: u32, h: u32) -> PixelBuffer {
+        let mut frame = PixelBufferMut::new(
+            w,
+            h,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            ColorMatrix::Bt709,
+        )
+        .unwrap();
+        {
+            let mut lock = frame.lock().unwrap();
+            for i in 0..2 {
+                let plane = lock.plane_mut(i).unwrap();
+                for y in 0..plane.height {
+                    for x in 0..plane.stride {
+                        plane.data[y * plane.stride + x] =
+                            (16 + (x * 7 + y * 13 + i * 50) % 220) as u8;
+                    }
+                }
+            }
+        }
+        frame.into_shared()
+    }
+
+    fn layer(content: Content, (x, y, w, h): (f32, f32, f32, f32), opacity: f32) -> Layer {
+        Layer {
+            content,
+            x,
+            y,
+            w,
+            h,
+            opacity,
+            region: FULL_REGION,
+            fx: Fx::default(),
+        }
+    }
+
+    /// A scene with every kind of content, shape, border and shadow.
+    fn mixed_scene() -> Vec<Layer> {
+        let raster = Raster {
+            width: 16,
+            height: 16,
+            data: (0..16 * 16)
+                .flat_map(|i| {
+                    let a = (i * 3 % 256) as u8;
+                    [a / 2, a / 3, a, a]
+                })
+                .collect(),
+        };
+        let shape = Shape {
+            w: 60.0,
+            h: 60.0,
+            radius: 30.0,
+            border: 4.0,
+            border_rgb: 0xFF8800,
+        };
+        let mut video = layer(
+            Content::Frame(nv12_gradient(64, 48)),
+            (10.0, 8.0, 100.0, 60.0),
+            0.7,
+        );
+        video.region = [0.1, 0.2, 0.9, 0.8];
+        let mut shadow = layer(Content::Color(0), (75.0, 15.0, 70.0, 70.0), 1.0);
+        shadow.fx = Fx {
+            shape: Some(Shape {
+                border: 0.0,
+                ..shape
+            }),
+            shadow: Some((8.0, 0.6)),
+        };
+        let mut circle = layer(
+            Content::Frame(bgra(32, 32, 200, 40, 90)),
+            (80.0, 20.0, 60.0, 60.0),
+            1.0,
+        );
+        circle.fx.shape = Some(shape);
+        vec![
+            layer(Content::Color(0x203040), (0.0, 0.0, 160.0, 90.0), 1.0),
+            video,
+            shadow,
+            circle,
+            layer(
+                Content::Raster(Arc::new(raster)),
+                (5.0, 50.0, 48.0, 36.0),
+                0.5,
+            ),
+        ]
+    }
+
+    /// Largest difference between two NV12 frames, and how many bytes
+    /// differ by more than 2.
+    fn nv12_diff(a: &PixelBuffer, b: &PixelBuffer) -> (u8, usize) {
+        let (la, lb) = (a.lock_read().unwrap(), b.lock_read().unwrap());
+        let mut worst = (0, 0);
+        for i in 0..2 {
+            let (pa, pb) = (la.plane(i).unwrap(), lb.plane(i).unwrap());
+            for y in 0..pa.height {
+                for x in 0..pa.width * (i + 1) {
+                    let d = pa.data[y * pa.stride + x].abs_diff(pb.data[y * pb.stride + x]);
+                    worst.0 = worst.0.max(d);
+                    worst.1 += usize::from(d > 2);
+                }
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn gpu_matches_the_cpu() {
+        let layers = mixed_scene();
+        let fade = &layers[1..3];
+        for target in [Target::Program, Target::Preview(120, 68)] {
+            for (second, opacity) in [(None, 1.0), (Some(fade), 0.4), (None, 0.3)] {
+                let mut gpu = compositor(160, 90);
+                assert!(gpu.gpu.is_some(), "Direct3D 11 or WARP");
+                let mut cpu = compositor(160, 90);
+                cpu.gpu = None;
+                let a = gpu.render_mix(&layers, second, opacity, target).unwrap();
+                let b = cpu.render_mix(&layers, second, opacity, target).unwrap();
+                assert!(gpu.gpu.is_some(), "the GPU path ran");
+                let (worst, off) = nv12_diff(&a, &b);
+                let total = (a.width() * a.height() * 3 / 2) as usize;
+                // Rounding differs by a step or two; nearest sampling may pick
+                // the neighbor texel on a few pixel edges.
+                assert!(
+                    off * 200 <= total,
+                    "{target:?} {opacity}: {off} of {total} bytes off by more than 2 (worst {worst})"
+                );
+            }
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub mod camera;
 pub mod capture;
 pub mod cg;
 pub mod cv;
+pub mod d3d;
 pub mod fs;
 pub mod input;
 pub mod iokit;

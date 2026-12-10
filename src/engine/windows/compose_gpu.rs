@@ -1,0 +1,157 @@
+//! The compositor's Direct3D 11 path: turns layers into quads for
+//! `platform::d3d` and keeps the uploaded images between frames.
+
+use super::{Content, Layer, Raster, background};
+use platform::cv::PixelBufferMut;
+use platform::d3d::{Fill, Gpu, Quad, Shape, Targets, Texture};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Renders an image stays uploaded after it was last drawn.
+const KEEP_RENDERS: u64 = 8;
+
+pub(super) struct GpuState {
+    gpu: Arc<Gpu>,
+    program: Option<Targets>,
+    preview: Option<Targets>,
+    /// Uploaded rasters by address; the `Arc` keeps the address from being reused.
+    rasters: HashMap<usize, (Arc<Raster>, Texture, u64)>,
+    renders: u64,
+}
+
+/// What a layer is drawn with.
+enum Source {
+    Color(u32),
+    Frame(usize),
+    Raster(usize),
+}
+
+impl GpuState {
+    pub(super) fn new(gpu: Arc<Gpu>) -> Self {
+        Self {
+            gpu,
+            program: None,
+            preview: None,
+            rasters: HashMap::new(),
+            renders: 0,
+        }
+    }
+
+    /// Same contract as the CPU path of `render_mix`: `first`, then `second`
+    /// on top at `opacity`, or `first` fading to black at `opacity`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render(
+        &mut self,
+        canvas: (f32, f32),
+        first: &[Layer],
+        second: Option<&[Layer]>,
+        opacity: f32,
+        preview: bool,
+        out: &mut PixelBufferMut,
+        bt601: bool,
+        video_range: bool,
+    ) -> Option<()> {
+        self.renders += 1;
+        let (tw, th) = (out.width() as f32, out.height() as f32);
+        let (skip, color) = background(first, canvas);
+        let mut drawn: Vec<(&Layer, f32)> = first[skip..].iter().map(|l| (l, 1.0)).collect();
+        if let Some(second) = second {
+            drawn.extend(second.iter().map(|l| (l, opacity)));
+        }
+
+        // Upload first, so the quads can borrow every texture at once.
+        let mut frames = Vec::new();
+        let mut sources = Vec::with_capacity(drawn.len());
+        for &(layer, _) in &drawn {
+            sources.push(match &layer.content {
+                Content::Color(c) => Some(Source::Color(*c)),
+                Content::Frame(frame) => self.gpu.upload_frame(frame).map(|t| {
+                    frames.push(t);
+                    Source::Frame(frames.len() - 1)
+                }),
+                Content::Raster(raster) => self.raster(raster).map(Source::Raster),
+            });
+        }
+
+        let (sx, sy) = (tw / canvas.0.max(1.0), th / canvas.1.max(1.0));
+        let mut quads = Vec::with_capacity(drawn.len() + 1);
+        for (&(layer, mul), source) in drawn.iter().zip(&sources) {
+            let Some(source) = source else { continue };
+            // Same quantized opacity as the CPU path.
+            let alpha = ((layer.opacity * mul).clamp(0.0, 1.0) * 256.0) as u32;
+            if alpha == 0 {
+                continue;
+            }
+            let fill = match *source {
+                Source::Color(c) => Fill::Color(c),
+                Source::Frame(i) => Fill::Texture(&frames[i]),
+                Source::Raster(key) => Fill::Texture(&self.rasters[&key].1),
+            };
+            let (lx, ly, lw, lh) = (layer.x * sx, layer.y * sy, layer.w * sx, layer.h * sy);
+            let edge = |v: f32, max: f32| (v.round().max(0.0) as u32).min(max as u32);
+            quads.push(Quad {
+                fill,
+                bounds: [
+                    edge(lx, tw),
+                    edge(ly, th),
+                    edge(lx + lw, tw),
+                    edge(ly + lh, th),
+                ],
+                rect: [lx, ly, lw, lh],
+                region: layer.region,
+                opacity: alpha as f32 / 256.0,
+                shape: layer.fx.shape.map(|shape| Shape {
+                    center: (layer.x + layer.w / 2.0, layer.y + layer.h / 2.0),
+                    half: (shape.w / 2.0, shape.h / 2.0),
+                    radius: shape.radius,
+                    border: shape.border,
+                    border_rgb: shape.border_rgb,
+                    scale: (sx, sy),
+                    shadow: layer.fx.shadow,
+                }),
+            });
+        }
+        if second.is_none() && opacity < 1.0 {
+            let k = (opacity.clamp(0.0, 1.0) * 256.0) as u32;
+            quads.push(Quad {
+                fill: Fill::Color(0),
+                bounds: [0, 0, tw as u32, th as u32],
+                rect: [0.0, 0.0, tw, th],
+                region: super::FULL_REGION,
+                opacity: 1.0 - k as f32 / 256.0,
+                shape: None,
+            });
+        }
+
+        let targets = if preview {
+            &mut self.preview
+        } else {
+            &mut self.program
+        };
+        let done = self
+            .gpu
+            .render(targets, color, &quads, out, bt601, video_range);
+        let renders = self.renders;
+        self.rasters
+            .retain(|_, (_, _, last)| renders - *last <= KEEP_RENDERS);
+        done
+    }
+
+    /// The uploaded texture of `raster`, uploading it on first use.
+    fn raster(&mut self, raster: &Arc<Raster>) -> Option<usize> {
+        if raster.width == 0 || raster.height == 0 {
+            return None;
+        }
+        let key = Arc::as_ptr(raster) as usize;
+        if let Some(entry) = self.rasters.get_mut(&key) {
+            entry.2 = self.renders;
+            return Some(key);
+        }
+        let texture = self
+            .gpu
+            .upload_premultiplied(raster.width, raster.height, &raster.data)?;
+        self.rasters
+            .insert(key, (raster.clone(), texture, self.renders));
+        Some(key)
+    }
+}
