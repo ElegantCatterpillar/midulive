@@ -3,16 +3,18 @@
 //! canvas at the target size and writes NV12 for the encoder or the preview.
 //! Image files are decoded with WIC off the render thread; text and countdowns
 //! are drawn with DirectWrite, like the chat highlight card (see `chat`).
-//! TODO(windows): Twitch alerts; Direct3D 11 for speed.
+//! TODO(windows): Direct3D 11 for speed.
 
 #[path = "chat.rs"]
 mod chat;
 #[path = "chat_feed.rs"]
 mod chat_feed;
+#[path = "twitch_alerts.rs"]
+mod twitch_alerts;
 
 use crate::config::{
     ChatHighlight, ChatMessage, ChatOverlayStyle, Countdown, CountdownFont, CountdownStyle,
-    CountdownWeight, Mask, Scene, SourceKind, TwitchAlert, contain,
+    CountdownWeight, Mask, Scene, SourceKind, contain,
 };
 use crate::engine::gpu::Renderer;
 use crate::engine::sys::{BufferPool, ColorMatrix, PixelBuffer};
@@ -172,6 +174,13 @@ pub struct Compositor {
     /// The chat messages the feeds were last given, and whether live.
     feed_messages: Arc<Vec<ChatMessage>>,
     feed_live: bool,
+    /// The Twitch alert on view and the cards drawn for it, by source id.
+    alert: twitch_alerts::Shown,
+    alerts: HashMap<u64, twitch_alerts::AlertCard>,
+    /// Layers of the "Twitch alerts" sources, kept out of the shared output.
+    twitch_layers: Vec<Layer>,
+    /// Only test alerts among them: they go to the preview, not the stream.
+    twitch_preview_only: bool,
 }
 
 struct ChatCard {
@@ -202,6 +211,10 @@ impl Compositor {
             feeds: HashMap::new(),
             feed_messages: Arc::default(),
             feed_live: false,
+            alert: Default::default(),
+            alerts: HashMap::new(),
+            twitch_layers: Vec::new(),
+            twitch_preview_only: false,
         }
     }
 
@@ -272,16 +285,6 @@ impl Compositor {
         self.chat = chat;
     }
 
-    pub fn set_twitch_alert(&mut self, _alert: Option<Arc<TwitchAlert>>) {}
-
-    pub fn take_twitch_layers(&mut self) -> Option<TwitchLayers> {
-        None
-    }
-
-    pub fn shows_twitch_alert(&self) -> bool {
-        false
-    }
-
     fn note_size(&mut self, id: u64, size: (f32, f32)) {
         self.sizes_changed |= self.native_sizes.insert(id, size) != Some(size);
     }
@@ -298,6 +301,8 @@ impl Compositor {
         mut frame_for: impl FnMut(usize) -> Option<SourceFrame>,
     ) -> Vec<Layer> {
         self.chat_rect = None;
+        self.twitch_layers.clear();
+        self.twitch_preview_only = false;
         let mut layers = Vec::with_capacity(scene.sources.len());
         for (index, source) in scene.sources.iter().enumerate() {
             if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
@@ -357,8 +362,10 @@ impl Compositor {
                     feed.draw(source, style, self.feed_live, &mut layers);
                     continue;
                 }
-                // TODO(windows): Twitch alerts.
-                _ => None,
+                SourceKind::TwitchAlerts(style) => {
+                    self.compose_twitch_alerts(source, style);
+                    continue;
+                }
             };
             let Some(content) = content else { continue };
             let (iw, ih) = match &content {
@@ -428,6 +435,7 @@ impl Compositor {
             });
         }
         self.chat_settling &= self.chat_animating();
+        self.alert.settling &= self.alert.animating(self.clock);
         layers
     }
 
@@ -679,7 +687,7 @@ impl Compositor {
 
     /// The chat message is still coming in or going away: compose every frame.
     pub fn animating(&self) -> bool {
-        self.chat_animating()
+        self.chat_animating() || self.alert.animating(self.clock)
     }
 
     /// Gives the feeds the chat messages; returns whether to compose again.
@@ -698,7 +706,7 @@ impl Compositor {
 
     /// The rested state (fully in or fully out) is still to be composed.
     pub fn needs_chat_settle(&self) -> bool {
-        self.chat_settling
+        self.chat_settling || self.alert.settling
     }
 
     pub fn render(&mut self, layers: &[Layer], target: Target) -> Option<PixelBuffer> {

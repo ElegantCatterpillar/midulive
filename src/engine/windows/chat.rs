@@ -12,7 +12,7 @@ pub(super) const CHAT_ENTRANCE: Duration = Duration::from_millis(700);
 /// How long it takes to go away.
 pub(super) const CHAT_EXIT: Duration = Duration::from_millis(300);
 /// Background of the card (and color of the author's initial).
-const CHAT_BACKGROUND: u32 = 0x101116;
+pub(super) const CHAT_BACKGROUND: u32 = 0x101116;
 /// Corner radius of the card, relative to the font size.
 pub(super) const CHAT_RADIUS: f32 = 0.55;
 /// Stands in the text for an emote with an image.
@@ -235,7 +235,7 @@ pub(super) fn contained(image: Image, area: Rect) -> (Image, Rect, f32) {
 
 /// Initial of the author for their circle: the first letter or digit of the
 /// name (without YouTube's @), uppercased.
-fn chat_initial(name: &str) -> Option<String> {
+pub(super) fn chat_initial(name: &str) -> Option<String> {
     let name = name.trim();
     let first = name
         .chars()
