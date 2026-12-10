@@ -216,6 +216,14 @@ pub fn shared() -> Option<Arc<Gpu>> {
     }
 }
 
+/// Held by tests that replace the shared device, and by tests that need it
+/// to stay the same while they run.
+#[cfg(test)]
+pub(crate) fn device_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Forgets a device that stopped working (removed or reset), so the next
 /// `shared` creates a new one. Holders of the old device keep their handle.
 pub fn discard(gpu: &Arc<Gpu>) {
@@ -1310,6 +1318,7 @@ mod tests {
 
     #[test]
     fn discarded_devices_are_replaced() {
+        let _device = device_test_lock();
         let first = shared().expect("Direct3D 11 or WARP");
         discard(&first);
         let second = shared().expect("a new device");

@@ -528,6 +528,7 @@ mod tests {
 
     #[test]
     fn captures_a_frame_of_the_primary_display() {
+        let _device = crate::d3d::device_test_lock();
         let primary = displays()
             .into_iter()
             .find(|d| d.primary)
