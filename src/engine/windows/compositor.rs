@@ -762,7 +762,7 @@ impl Compositor {
         if pool.as_ref().is_none_or(|p| (p.width, p.height) != (w, h)) {
             *pool = BufferPool::new(w, h, format, matrix);
         }
-        let mut out = pool.as_ref()?.next_mut()?;
+        pool.as_ref()?;
         let canvas = (self.canvas.0 as f32, self.canvas.1 as f32);
         let video_range = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         // The GPU path converts to NV12 in 2x2 blocks; other sizes stay on the CPU.
@@ -775,22 +775,30 @@ impl Compositor {
                 log::info!("Direct3D 11 compositor available again");
             }
         }
+        let mut out = None;
         if let Some(gpu) = self.gpu.as_mut().filter(|_| even) {
             let preview = matches!(target, Target::Preview(..));
             let bt601 = matrix == ColorMatrix::Bt601;
+            // The program stays on the GPU for the encoder; the preview is
+            // read back for the UI.
+            let output = if !preview && gpu.device().nv12_frames() {
+                compose_gpu::Output::Frame(w, h)
+            } else {
+                compose_gpu::Output::Buffer(out.insert(pool.as_ref()?.next_mut()?))
+            };
             let drawn = gpu.render(
                 canvas,
                 first,
                 second,
                 opacity,
                 preview,
-                &mut out,
+                output,
                 bt601,
                 video_range,
             );
-            if drawn.is_some() {
+            if let Some(frame) = drawn {
                 self.gpu_failures = 0;
-                return Some(out.into_shared());
+                return frame.or_else(|| out.map(|out| out.into_shared()));
             }
             // One failure may be transient (a resize, a busy driver); this
             // frame goes to the CPU and only repeated failures turn the GPU off.
@@ -808,6 +816,10 @@ impl Compositor {
                 log::warn!("Direct3D 11 render failed; compositing this frame on the CPU");
             }
         }
+        let mut out = match out {
+            Some(out) => out,
+            None => pool.as_ref()?.next_mut()?,
+        };
         let (tw, th) = (w as usize, h as usize);
         self.rgb.resize(tw * th * 3, 0);
         draw(&mut self.rgb, tw, th, canvas, first, 1.0, true);
@@ -1527,6 +1539,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn program_frames_stay_on_the_gpu() {
+        let layers = mixed_scene();
+        let mut comp = compositor(160, 90);
+        let nv12 = comp.gpu.as_ref().is_some_and(|g| g.device().nv12_frames());
+        if !nv12 {
+            eprintln!("skipped: no NV12 render targets on this device");
+            return;
+        }
+        let pending = comp
+            .submit_frame(&layers, Target::Program, Some((120, 68)))
+            .unwrap();
+        let (program, preview) = comp.complete_render(pending).unwrap();
+        let preview = preview.expect("a preview");
+        assert!(program.gpu_image().is_some(), "the program is a GPU frame");
+        assert!(!program.has_cpu_copy(), "the preview did not read it back");
+        assert_eq!(
+            program.pixel_format(),
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        );
+        assert!(preview.has_cpu_copy(), "the preview is read back");
     }
 
     #[test]

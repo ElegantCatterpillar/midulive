@@ -4,24 +4,25 @@
 //! The shaders mirror the CPU compositor of the app pixel for pixel: nearest
 //! sampling, the same YCbCr matrices and ranges, and the same rounded-box
 //! shape, border and shadow. One device is shared by every compositor; its
-//! immediate context is only used under a lock.
+//! immediate context is only used under a lock. The program output can stay
+//! on the GPU as an NV12 texture that the encoder takes as is.
 
 use crate::cv::formats::{
     kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     kCVPixelFormatType_OneComponent8,
 };
-use crate::cv::{PixelBuffer, PixelBufferMut};
-use std::sync::{Arc, Mutex};
+use crate::cv::{ColorMatrix, PixelBuffer, PixelBufferMut};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
-    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, ID3DBlob,
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, D3D11_SRV_DIMENSION_TEXTURE2D, ID3DBlob,
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM,
-    DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM,
+    DXGI_FORMAT_R8G8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::core::{Interface, PCSTR, s};
 
@@ -228,10 +229,15 @@ pub fn discard(gpu: &Arc<Gpu>) {
 pub struct Gpu {
     device: ID3D11Device,
     pipeline: Mutex<Pipeline>,
+    /// Whether NV12 textures can be drawn into and read by the shaders.
+    nv12: bool,
 }
 
 struct Pipeline {
     context: ID3D11DeviceContext,
+    /// Keeps other users of the context (the encoder) out of a whole
+    /// sequence of calls, not just each call.
+    multithread: ID3D11Multithread,
     vs: ID3D11VertexShader,
     quad: ID3D11PixelShader,
     luma: ID3D11PixelShader,
@@ -241,12 +247,36 @@ struct Pipeline {
     params: ID3D11Buffer,
 }
 
-/// A BGRA frame kept on the GPU, such as a captured screen. Read by the
-/// compositor without leaving the GPU; `read` copies it to CPU memory.
+/// The pipeline, with the context's own lock held as well.
+struct Locked<'a>(MutexGuard<'a, Pipeline>);
+
+impl std::ops::Deref for Locked<'_> {
+    type Target = Pipeline;
+
+    fn deref(&self) -> &Pipeline {
+        &self.0
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        // SAFETY: paired with the `Enter` in `Gpu::lock`.
+        unsafe { self.0.multithread.Leave() }
+    }
+}
+
+/// A frame kept on the GPU: a captured screen (BGRA) or a composed output
+/// (NV12). Read by the compositor without leaving the GPU; `read` copies it
+/// to CPU memory.
 pub struct GpuImage {
     gpu: Arc<Gpu>,
     texture: ID3D11Texture2D,
+    /// The whole BGRA image, or the luma plane of NV12.
     view: ID3D11ShaderResourceView,
+    /// The chroma plane of NV12.
+    chroma: Option<ID3D11ShaderResourceView>,
+    /// Luma and chroma targets of an NV12 output.
+    targets: Option<[ID3D11RenderTargetView; 2]>,
     size: (u32, u32),
 }
 
@@ -270,8 +300,16 @@ impl GpuImage {
         self.size
     }
 
-    /// Tight BGRA rows and their stride, copied from the GPU.
-    pub(crate) fn read(&self) -> Option<(Vec<u8>, usize)> {
+    pub fn is_nv12(&self) -> bool {
+        self.chroma.is_some()
+    }
+
+    pub fn gpu(&self) -> &Arc<Gpu> {
+        &self.gpu
+    }
+
+    /// Tight rows of each plane and their stride, copied from the GPU.
+    pub(crate) fn read(&self) -> Option<Vec<(Vec<u8>, usize)>> {
         self.gpu.read_image(self)
     }
 }
@@ -335,6 +373,12 @@ pub struct Targets {
     size: (u32, u32),
     canvas_rtv: ID3D11RenderTargetView,
     canvas_srv: ID3D11ShaderResourceView,
+    /// Made the first time the output is read back.
+    planes: Option<Planes>,
+}
+
+/// NV12 planes drawn for a readback, and their staging copies.
+struct Planes {
     luma: ID3D11Texture2D,
     luma_rtv: ID3D11RenderTargetView,
     chroma: ID3D11Texture2D,
@@ -354,6 +398,19 @@ fn rgb(c: u32) -> [f32; 3] {
 fn create_device(
     kind: D3D_DRIVER_TYPE,
 ) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
+    // Video support lets Media Foundation encode from this device; drivers
+    // without it still composite.
+    let video = D3D11_CREATE_DEVICE_FLAG(
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0,
+    );
+    create_device_with(kind, video)
+        .or_else(|_| create_device_with(kind, D3D11_CREATE_DEVICE_BGRA_SUPPORT))
+}
+
+fn create_device_with(
+    kind: D3D_DRIVER_TYPE,
+    flags: D3D11_CREATE_DEVICE_FLAG,
+) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
     let (mut device, mut context) = (None, None);
     // SAFETY: out pointers are valid for the call.
     unsafe {
@@ -361,7 +418,7 @@ fn create_device(
             None,
             kind,
             Default::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            flags,
             None,
             D3D11_SDK_VERSION,
             Some(&mut device),
@@ -465,10 +522,18 @@ impl Gpu {
                 .map_err(err)?;
         }
         let missing = || "Direct3D object not created".to_string();
+        let wanted = (D3D11_FORMAT_SUPPORT_TEXTURE2D.0
+            | D3D11_FORMAT_SUPPORT_RENDER_TARGET.0
+            | D3D11_FORMAT_SUPPORT_SHADER_LOAD.0) as u32;
+        // SAFETY: plain query on a live device.
+        let nv12 = unsafe { device.CheckFormatSupport(DXGI_FORMAT_NV12) }
+            .is_ok_and(|s| s & wanted == wanted);
         Ok(Self {
             device,
+            nv12,
             pipeline: Mutex::new(Pipeline {
                 context,
+                multithread,
                 vs: vs.ok_or_else(missing)?,
                 quad,
                 luma,
@@ -579,6 +644,135 @@ impl Gpu {
         &self.device
     }
 
+    /// Whether `render_frame` can keep outputs on the GPU.
+    pub fn nv12_frames(&self) -> bool {
+        self.nv12
+    }
+
+    /// The pipeline, with the context reserved for the whole sequence of
+    /// calls that follows.
+    fn lock(&self) -> Locked<'_> {
+        let p = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: plain call on a live object; `Locked` leaves on drop.
+        unsafe { p.multithread.Enter() };
+        Locked(p)
+    }
+
+    /// A view of one plane of `texture`, read as `format`.
+    fn plane_view(
+        &self,
+        texture: &ID3D11Texture2D,
+        format: DXGI_FORMAT,
+    ) -> Option<ID3D11ShaderResourceView> {
+        let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                },
+            },
+        };
+        let mut view = None;
+        // SAFETY: valid texture, descriptor and out pointer.
+        unsafe {
+            self.device
+                .CreateShaderResourceView(texture, Some(&desc), Some(&mut view))
+        }
+        .ok()?;
+        view
+    }
+
+    /// A render target on one plane of `texture`, written as `format`.
+    fn plane_target(
+        &self,
+        texture: &ID3D11Texture2D,
+        format: DXGI_FORMAT,
+    ) -> Option<ID3D11RenderTargetView> {
+        let desc = D3D11_RENDER_TARGET_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 },
+            },
+        };
+        let mut view = None;
+        // SAFETY: valid texture, descriptor and out pointer.
+        unsafe {
+            self.device
+                .CreateRenderTargetView(texture, Some(&desc), Some(&mut view))
+        }
+        .ok()?;
+        view
+    }
+
+    /// An NV12 texture both drawn into and read by the shaders.
+    fn nv12_texture(
+        &self,
+        size: (u32, u32),
+        data: Option<(&[u8], usize)>,
+    ) -> Option<ID3D11Texture2D> {
+        self.texture(
+            size,
+            DXGI_FORMAT_NV12,
+            D3D11_USAGE_DEFAULT,
+            D3D11_BIND_FLAG(D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0),
+            D3D11_CPU_ACCESS_FLAG(0),
+            data,
+        )
+    }
+
+    /// A pooled image of `size` no frame refers to, or a new one.
+    fn pooled(
+        self: &Arc<Self>,
+        pool: &mut FramePool,
+        size: (u32, u32),
+        nv12: bool,
+    ) -> Option<Arc<GpuImage>> {
+        pool.images
+            .retain(|i| i.size == size && i.is_nv12() == nv12 && Arc::ptr_eq(&i.gpu, self));
+        // Only the pool refers to an image no frame holds any more.
+        if let Some(image) = pool.images.iter().find(|i| Arc::strong_count(i) == 1) {
+            return Some(image.clone());
+        }
+        let image = if nv12 {
+            let texture = self.nv12_texture(size, None)?;
+            Arc::new(GpuImage {
+                gpu: self.clone(),
+                view: self.plane_view(&texture, DXGI_FORMAT_R8_UNORM)?,
+                chroma: Some(self.plane_view(&texture, DXGI_FORMAT_R8G8_UNORM)?),
+                targets: Some([
+                    self.plane_target(&texture, DXGI_FORMAT_R8_UNORM)?,
+                    self.plane_target(&texture, DXGI_FORMAT_R8G8_UNORM)?,
+                ]),
+                texture,
+                size,
+            })
+        } else {
+            let texture = self.texture(
+                size,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                D3D11_USAGE_DEFAULT,
+                D3D11_BIND_SHADER_RESOURCE,
+                D3D11_CPU_ACCESS_FLAG(0),
+                None,
+            )?;
+            Arc::new(GpuImage {
+                gpu: self.clone(),
+                view: self.view(&texture)?,
+                chroma: None,
+                targets: None,
+                texture,
+                size,
+            })
+        };
+        if pool.images.len() < POOLED {
+            pool.images.push(image.clone());
+        }
+        Some(image)
+    }
+
     /// Copies the top-left `size` of `source`, a BGRA texture of this device,
     /// into a pooled texture and wraps it as a frame.
     pub fn copy_frame(
@@ -587,32 +781,7 @@ impl Gpu {
         size: (u32, u32),
         pool: &mut FramePool,
     ) -> Option<PixelBuffer> {
-        pool.images
-            .retain(|i| i.size == size && Arc::ptr_eq(&i.gpu, self));
-        // Only the pool refers to an image no frame holds any more.
-        let image = match pool.images.iter().find(|i| Arc::strong_count(i) == 1) {
-            Some(image) => image.clone(),
-            None => {
-                let texture = self.texture(
-                    size,
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                    D3D11_USAGE_DEFAULT,
-                    D3D11_BIND_SHADER_RESOURCE,
-                    D3D11_CPU_ACCESS_FLAG(0),
-                    None,
-                )?;
-                let image = Arc::new(GpuImage {
-                    gpu: self.clone(),
-                    view: self.view(&texture)?,
-                    texture,
-                    size,
-                });
-                if pool.images.len() < POOLED {
-                    pool.images.push(image.clone());
-                }
-                image
-            }
-        };
+        let image = self.pooled(pool, size, false)?;
         let area = D3D11_BOX {
             left: 0,
             top: 0,
@@ -621,7 +790,7 @@ impl Gpu {
             bottom: size.1,
             back: 1,
         };
-        let p = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
+        let p = self.lock();
         // SAFETY: both textures belong to this device, are BGRA and hold at
         // least `size`; the context is used under the lock.
         unsafe {
@@ -631,61 +800,113 @@ impl Gpu {
         Some(PixelBuffer::from_gpu(image))
     }
 
-    fn read_image(&self, image: &GpuImage) -> Option<(Vec<u8>, usize)> {
+    /// A new NV12 texture holding a copy of `image`, an NV12 frame of this
+    /// device, for a consumer that keeps it longer than the pool would.
+    pub fn copy_texture(&self, image: &GpuImage) -> Option<ID3D11Texture2D> {
+        if !image.is_nv12() || !std::ptr::eq(Arc::as_ptr(&image.gpu), self) {
+            return None;
+        }
+        let texture = self.nv12_texture(image.size, None)?;
+        let p = self.lock();
+        // SAFETY: same device, format and size; used under the lock.
+        unsafe { p.context.CopyResource(&texture, &image.texture) };
+        Some(texture)
+    }
+
+    /// A new NV12 texture from contiguous planes: `size.1` rows of luma,
+    /// then the chroma rows, all `size.0` bytes long.
+    pub fn upload_nv12(&self, size: (u32, u32), data: &[u8]) -> Option<ID3D11Texture2D> {
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        if w < 2 || h < 2 || w % 2 != 0 || h % 2 != 0 || data.len() < w * h * 3 / 2 {
+            return None;
+        }
+        self.nv12_texture(size, Some((data, w)))
+    }
+
+    fn read_image(&self, image: &GpuImage) -> Option<Vec<(Vec<u8>, usize)>> {
+        let format = if image.is_nv12() {
+            DXGI_FORMAT_NV12
+        } else {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        };
         let staging = self.texture(
             image.size,
-            DXGI_FORMAT_B8G8R8A8_UNORM,
+            format,
             D3D11_USAGE_STAGING,
             D3D11_BIND_FLAG(0),
             D3D11_CPU_ACCESS_READ,
             None,
         )?;
         let (width, height) = (image.size.0 as usize, image.size.1 as usize);
-        let row = width * 4;
-        let mut data = vec![0; row * height];
-        let p = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
+        // (bytes per row, rows) of each plane; NV12 chroma follows the luma
+        // rows in the mapping.
+        let planes: &[(usize, usize)] = if image.is_nv12() {
+            &[(width, height), (width, height / 2)]
+        } else {
+            &[(width * 4, height)]
+        };
+        let p = self.lock();
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        let mut out = Vec::with_capacity(planes.len());
         // SAFETY: both textures belong to this device with the same size and
-        // format; the mapping holds `height` rows of `RowPitch` bytes and is
-        // released before the lock.
+        // format; the mapping holds every plane's rows at `RowPitch` bytes,
+        // chroma after `height` luma rows, and is released before the lock.
         unsafe {
             p.context.CopyResource(&staging, &image.texture);
             p.context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .inspect_err(|e| log::warn!("Reading a GPU frame failed: {}", e.message()))
                 .ok()?;
-            for (y, dst) in data.chunks_exact_mut(row).enumerate() {
-                let src = std::slice::from_raw_parts(
-                    mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize),
-                    row,
-                );
-                dst.copy_from_slice(src);
+            let pitch = mapped.RowPitch as usize;
+            let mut first_row = 0;
+            for &(row, rows) in planes {
+                let mut data = vec![0; row * rows];
+                for (y, dst) in data.chunks_exact_mut(row).enumerate() {
+                    let src = std::slice::from_raw_parts(
+                        mapped.pData.cast::<u8>().add((first_row + y) * pitch),
+                        row,
+                    );
+                    dst.copy_from_slice(src);
+                }
+                out.push((data, row));
+                first_row += rows;
             }
             p.context.Unmap(&staging, 0);
         }
-        Some((data, row))
+        Some(out)
     }
 
     /// Uploads a frame of any format the app produces. A frame already on
     /// this device is used in place.
     #[allow(non_upper_case_globals)]
     pub fn upload_frame(&self, frame: &PixelBuffer) -> Option<Texture> {
+        let format = frame.pixel_format();
+        let mut nv12_flags = 0;
+        if format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+            nv12_flags |= VIDEO_RANGE;
+        }
+        if frame.is_bt601() {
+            nv12_flags |= BT601;
+        }
         if let Some(image) = frame.gpu_image()
             && std::ptr::eq(Arc::as_ptr(&image.gpu), self)
         {
+            let (kind, flags) = match image.chroma {
+                Some(_) => (4, nv12_flags),
+                None => (1, 0),
+            };
             return Some(Texture {
-                views: [Some(image.view.clone()), None],
-                kind: 1,
+                views: [Some(image.view.clone()), image.chroma.clone()],
+                kind,
                 width: image.size.0,
                 height: image.size.1,
-                flags: 0,
+                flags,
                 _frame: Some(image.clone()),
             });
         }
         let lock = frame.lock_read()?;
         let p0 = lock.plane(0)?;
         let size = (p0.width as u32, p0.height as u32);
-        let format = frame.pixel_format();
         let (kind, views, flags) = match format {
             kCVPixelFormatType_32BGRA => (
                 1,
@@ -712,14 +933,7 @@ impl Gpu {
                     p1.data,
                     p1.stride,
                 )?;
-                let mut flags = 0;
-                if format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
-                    flags |= VIDEO_RANGE;
-                }
-                if frame.is_bt601() {
-                    flags |= BT601;
-                }
-                (4, [Some(luma), Some(chroma)], flags)
+                (4, [Some(luma), Some(chroma)], nv12_flags)
             }
         };
         Some(Texture {
@@ -757,32 +971,34 @@ impl Gpu {
 
     fn targets(&self, size: (u32, u32)) -> Option<Targets> {
         let rt = D3D11_BIND_FLAG(D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0);
-        let half = (size.0 / 2, size.1 / 2);
-        let none = D3D11_CPU_ACCESS_FLAG(0);
         let canvas = self.texture(
             size,
             DXGI_FORMAT_B8G8R8A8_UNORM,
             D3D11_USAGE_DEFAULT,
             rt,
-            none,
+            D3D11_CPU_ACCESS_FLAG(0),
             None,
         )?;
-        let luma = self.texture(
+        Some(Targets {
             size,
-            DXGI_FORMAT_R8_UNORM,
-            D3D11_USAGE_DEFAULT,
-            D3D11_BIND_RENDER_TARGET,
-            none,
-            None,
-        )?;
-        let chroma = self.texture(
-            half,
-            DXGI_FORMAT_R8G8_UNORM,
-            D3D11_USAGE_DEFAULT,
-            D3D11_BIND_RENDER_TARGET,
-            none,
-            None,
-        )?;
+            canvas_rtv: self.target_view(&canvas)?,
+            canvas_srv: self.view(&canvas)?,
+            planes: None,
+        })
+    }
+
+    fn planes(&self, size: (u32, u32)) -> Option<Planes> {
+        let half = (size.0 / 2, size.1 / 2);
+        let target = |size, format| {
+            self.texture(
+                size,
+                format,
+                D3D11_USAGE_DEFAULT,
+                D3D11_BIND_RENDER_TARGET,
+                D3D11_CPU_ACCESS_FLAG(0),
+                None,
+            )
+        };
         let read = |size, format| {
             self.texture(
                 size,
@@ -793,10 +1009,9 @@ impl Gpu {
                 None,
             )
         };
-        Some(Targets {
-            size,
-            canvas_rtv: self.target_view(&canvas)?,
-            canvas_srv: self.view(&canvas)?,
+        let luma = target(size, DXGI_FORMAT_R8_UNORM)?;
+        let chroma = target(half, DXGI_FORMAT_R8G8_UNORM)?;
+        Some(Planes {
             luma_rtv: self.target_view(&luma)?,
             chroma_rtv: self.target_view(&chroma)?,
             luma_read: read(size, DXGI_FORMAT_R8_UNORM)?,
@@ -804,6 +1019,22 @@ impl Gpu {
             luma,
             chroma,
         })
+    }
+
+    /// Targets of `size` (even, at least 2), made again when the size
+    /// changed.
+    fn targets_of<'t>(
+        &self,
+        targets: &'t mut Option<Targets>,
+        size: (u32, u32),
+    ) -> Option<&'t mut Targets> {
+        if size.0 < 2 || size.1 < 2 || size.0 % 2 != 0 || size.1 % 2 != 0 {
+            return None;
+        }
+        if targets.as_ref().is_none_or(|t| t.size != size) {
+            *targets = self.targets(size);
+        }
+        targets.as_mut()
     }
 
     /// Clears the canvas to `background`, draws `quads` in order, and writes
@@ -818,25 +1049,116 @@ impl Gpu {
         video_range: bool,
     ) -> Option<()> {
         let size = (out.width() as u32, out.height() as u32);
-        if size.0 < 2 || size.1 < 2 || size.0 % 2 != 0 || size.1 % 2 != 0 {
+        let t = self.targets_of(targets, size)?;
+        if t.planes.is_none() {
+            t.planes = self.planes(size);
+        }
+        let t = &*t;
+        let planes = t.planes.as_ref()?;
+        let p = self.lock();
+        let ctx = &p.context;
+        // SAFETY: every resource used below was created on this device and
+        // lives until the end of the call; the context is used under the lock.
+        unsafe {
+            self.draw(
+                &p,
+                t,
+                background,
+                quads,
+                flags(bt601, video_range),
+                [&planes.luma_rtv, &planes.chroma_rtv],
+            );
+            ctx.CopyResource(&planes.luma_read, &planes.luma);
+            ctx.CopyResource(&planes.chroma_read, &planes.chroma);
+
+            let mut lock = out.lock()?;
+            for (index, staging, bytes, scale) in
+                [(0, &planes.luma_read, 1, 1), (1, &planes.chroma_read, 2, 2)]
+            {
+                let plane = lock.plane_mut(index)?;
+                // The staging texture is exactly this size; never read past it.
+                let expected = (size.0 / scale, size.1 / scale);
+                if (plane.width as u32, plane.height as u32) != expected {
+                    return None;
+                }
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .inspect_err(|e| log::warn!("Map failed: {}", e.message()))
+                    .ok()?;
+                let row = plane.width * bytes;
+                for y in 0..plane.height {
+                    let src = std::slice::from_raw_parts(
+                        mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize),
+                        row,
+                    );
+                    plane.data[y * plane.stride..][..row].copy_from_slice(src);
+                }
+                ctx.Unmap(staging, 0);
+            }
+        }
+        Some(())
+    }
+
+    /// Like `render`, but the output stays on the GPU: an NV12 frame from
+    /// `pool`, read back only if someone reads its pixels. `None` when the
+    /// device can't draw NV12 (see `nv12_frames`).
+    pub fn render_frame(
+        self: &Arc<Self>,
+        targets: &mut Option<Targets>,
+        background: u32,
+        quads: &[Quad],
+        size: (u32, u32),
+        bt601: bool,
+        video_range: bool,
+        pool: &mut FramePool,
+    ) -> Option<PixelBuffer> {
+        if !self.nv12 {
             return None;
         }
-        if targets.as_ref().is_none_or(|t| t.size != size) {
-            *targets = self.targets(size);
+        let t = &*self.targets_of(targets, size)?;
+        let image = self.pooled(pool, size, true)?;
+        let [luma, chroma] = image.targets.as_ref()?;
+        let p = self.lock();
+        // SAFETY: as in `render`; the pooled image is held by no frame, so
+        // nothing reads it while it is drawn.
+        unsafe {
+            self.draw(
+                &p,
+                t,
+                background,
+                quads,
+                flags(bt601, video_range),
+                [luma, chroma],
+            );
         }
-        let t = targets.as_ref()?;
-        let p = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
+        drop(p);
+        let matrix = if bt601 {
+            ColorMatrix::Bt601
+        } else {
+            ColorMatrix::Bt709
+        };
+        Some(PixelBuffer::from_gpu_nv12(image, video_range, matrix))
+    }
+
+    /// Draws the layers into the canvas of `t`, then its NV12 planes into
+    /// `luma` (full size) and `chroma` (half size).
+    ///
+    /// # Safety
+    /// Every resource must belong to this device and `p` must be its locked
+    /// pipeline.
+    unsafe fn draw(
+        &self,
+        p: &Pipeline,
+        t: &Targets,
+        background: u32,
+        quads: &[Quad],
+        flags: i32,
+        [luma, chroma]: [&ID3D11RenderTargetView; 2],
+    ) {
         let ctx = &p.context;
+        let size = t.size;
         let target = [size.0 as f32, size.1 as f32, 0.0, 0.0];
-        let mut flags = 0;
-        if bt601 {
-            flags |= BT601;
-        }
-        if video_range {
-            flags |= VIDEO_RANGE;
-        }
-        // SAFETY: every resource bound below was created on this device and
-        // lives until the end of the call; the context is used under the lock.
+        // SAFETY: guaranteed by the caller.
         unsafe {
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
             ctx.IASetInputLayout(None);
@@ -916,8 +1238,8 @@ impl Gpu {
             };
             ctx.UpdateSubresource(&p.params, 0, None, (&raw const params).cast(), 0, 0);
             for (rtv, shader, area) in [
-                (&t.luma_rtv, &p.luma, size),
-                (&t.chroma_rtv, &p.chroma, (size.0 / 2, size.1 / 2)),
+                (luma, &p.luma, size),
+                (chroma, &p.chroma, (size.0 / 2, size.1 / 2)),
             ] {
                 ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
                 ctx.RSSetViewports(Some(&[viewport(area)]));
@@ -926,36 +1248,19 @@ impl Gpu {
             }
             ctx.OMSetRenderTargets(None, None);
             ctx.PSSetShaderResources(0, Some(&[None, None]));
-            ctx.CopyResource(&t.luma_read, &t.luma);
-            ctx.CopyResource(&t.chroma_read, &t.chroma);
-
-            let mut lock = out.lock()?;
-            for (index, staging, bytes, scale) in
-                [(0, &t.luma_read, 1, 1), (1, &t.chroma_read, 2, 2)]
-            {
-                let plane = lock.plane_mut(index)?;
-                // The staging texture is exactly this size; never read past it.
-                let expected = (size.0 / scale, size.1 / scale);
-                if (plane.width as u32, plane.height as u32) != expected {
-                    return None;
-                }
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                    .inspect_err(|e| log::warn!("Map failed: {}", e.message()))
-                    .ok()?;
-                let row = plane.width * bytes;
-                for y in 0..plane.height {
-                    let src = std::slice::from_raw_parts(
-                        mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize),
-                        row,
-                    );
-                    plane.data[y * plane.stride..][..row].copy_from_slice(src);
-                }
-                ctx.Unmap(staging, 0);
-            }
         }
-        Some(())
     }
+}
+
+fn flags(bt601: bool, video_range: bool) -> i32 {
+    let mut flags = 0;
+    if bt601 {
+        flags |= BT601;
+    }
+    if video_range {
+        flags |= VIDEO_RANGE;
+    }
+    flags
 }
 
 #[cfg(test)]
@@ -1126,6 +1431,135 @@ mod tests {
             !fresh.has_cpu_copy(),
             "the GPU frame was drawn without a readback"
         );
+    }
+
+    /// A white square on black, drawn by `quads` into an 8x4 target.
+    fn square() -> Quad<'static> {
+        Quad {
+            fill: Fill::Color(0xFFFFFF),
+            bounds: [2, 0, 6, 4],
+            rect: [2.0, 0.0, 4.0, 4.0],
+            region: [0.0, 0.0, 1.0, 1.0],
+            opacity: 1.0,
+            shape: None,
+        }
+    }
+
+    fn planes(frame: &PixelBuffer) -> (Vec<u8>, Vec<u8>) {
+        let lock = frame.lock_read().unwrap();
+        let (y, uv) = (lock.plane(0).unwrap(), lock.plane(1).unwrap());
+        let rows = |p: &crate::cv::Plane, bytes: usize| {
+            (0..p.height)
+                .flat_map(|r| p.row(r, p.width * bytes).to_vec())
+                .collect::<Vec<u8>>()
+        };
+        (rows(&y, 1), rows(&uv, 2))
+    }
+
+    #[test]
+    fn gpu_frames_match_the_planes_without_a_readback() {
+        let gpu = shared().expect("Direct3D 11 or WARP");
+        if !gpu.nv12_frames() {
+            eprintln!("skipped: no NV12 render targets on this device");
+            return;
+        }
+        let mut out = nv12(8, 4, false);
+        gpu.render(&mut None, 0x204060, &[square()], &mut out, false, true)
+            .unwrap();
+        let on_cpu = out.into_shared();
+        let mut pool = FramePool::default();
+        let frame = gpu
+            .render_frame(
+                &mut None,
+                0x204060,
+                &[square()],
+                (8, 4),
+                false,
+                true,
+                &mut pool,
+            )
+            .unwrap();
+        assert!(frame.gpu_image().is_some());
+        assert!(!frame.has_cpu_copy(), "no readback until someone reads");
+        assert!(frame.is_planar() && !frame.is_bt601());
+        assert_eq!(
+            frame.pixel_format(),
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        );
+        assert_eq!(planes(&frame), planes(&on_cpu));
+    }
+
+    #[test]
+    fn gpu_nv12_frames_draw_like_cpu_frames() {
+        let gpu = shared().expect("Direct3D 11 or WARP");
+        if !gpu.nv12_frames() {
+            eprintln!("skipped: no NV12 render targets on this device");
+            return;
+        }
+        let mut pool = FramePool::default();
+        let frame = gpu
+            .render_frame(
+                &mut None,
+                0x204060,
+                &[square()],
+                (8, 4),
+                true,
+                false,
+                &mut pool,
+            )
+            .unwrap();
+        let draw = |frame: &PixelBuffer| {
+            let texture = gpu.upload_frame(frame).unwrap();
+            let quad = Quad {
+                fill: Fill::Texture(&texture),
+                bounds: [0, 0, 8, 4],
+                rect: [0.0, 0.0, 8.0, 4.0],
+                region: [0.0, 0.0, 1.0, 1.0],
+                opacity: 1.0,
+                shape: None,
+            };
+            let mut out = nv12(8, 4, true);
+            gpu.render(&mut None, 0, &[quad], &mut out, true, false)
+                .unwrap();
+            planes(&out.into_shared())
+        };
+        let drawn = draw(&frame);
+        assert!(!frame.has_cpu_copy(), "drawn without a readback");
+        let (y, uv) = planes(&frame);
+        let mut copy = PixelBufferMut::new(
+            8,
+            4,
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            ColorMatrix::Bt601,
+        )
+        .unwrap();
+        {
+            let mut lock = copy.lock().unwrap();
+            lock.plane_mut(0).unwrap().data.copy_from_slice(&y);
+            lock.plane_mut(1).unwrap().data.copy_from_slice(&uv);
+        }
+        assert_eq!(drawn, draw(&copy.into_shared()));
+    }
+
+    #[test]
+    fn pooled_gpu_frames_are_reused_once_released() {
+        let gpu = shared().expect("Direct3D 11 or WARP");
+        if !gpu.nv12_frames() {
+            eprintln!("skipped: no NV12 render targets on this device");
+            return;
+        }
+        let mut pool = FramePool::default();
+        let raw = |f: &PixelBuffer| f.gpu_image().unwrap().texture.as_raw();
+        let mut render = || {
+            gpu.render_frame(&mut None, 0, &[], (8, 4), false, true, &mut pool)
+                .unwrap()
+        };
+        let first = render();
+        let held = raw(&first);
+        let second = render();
+        assert_ne!(raw(&second), held, "a frame in use is not overwritten");
+        drop(first);
+        assert_eq!(raw(&render()), held, "a released frame is reused");
     }
 
     #[test]

@@ -80,9 +80,14 @@ impl Inner {
             return Some(planes);
         }
         let image = self.gpu.as_ref()?;
-        let (data, stride) = image.read()?;
-        let plane = PlaneBuf { data, stride, width: self.width, height: self.height };
-        Some(self.planes.get_or_init(|| vec![plane]))
+        let sizes = [(self.width, self.height), (self.width.div_ceil(2), self.height.div_ceil(2))];
+        let planes = image
+            .read()?
+            .into_iter()
+            .zip(sizes)
+            .map(|((data, stride), (width, height))| PlaneBuf { data, stride, width, height })
+            .collect();
+        Some(self.planes.get_or_init(|| planes))
     }
 }
 
@@ -137,6 +142,24 @@ impl PixelBuffer {
             height: height as usize,
             format: kCVPixelFormatType_32BGRA,
             matrix: ColorMatrix::Bt709,
+            planes: OnceLock::new(),
+            gpu: Some(image),
+        }))
+    }
+
+    /// An NV12 frame kept in a GPU texture.
+    pub(crate) fn from_gpu_nv12(image: Arc<GpuImage>, video_range: bool, matrix: ColorMatrix) -> Self {
+        let (width, height) = image.size();
+        let format = if video_range {
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        } else {
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        };
+        PixelBuffer(Arc::new(Inner {
+            width: width as usize,
+            height: height as usize,
+            format,
+            matrix,
             planes: OnceLock::new(),
             gpu: Some(image),
         }))

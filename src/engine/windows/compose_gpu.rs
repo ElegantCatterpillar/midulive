@@ -2,8 +2,8 @@
 //! `platform::d3d` and keeps the uploaded images between frames.
 
 use super::{Content, Layer, Raster, background};
-use platform::cv::PixelBufferMut;
-use platform::d3d::{Fill, Gpu, Quad, Shape, Targets, Texture};
+use platform::cv::{PixelBuffer, PixelBufferMut};
+use platform::d3d::{Fill, FramePool, Gpu, Quad, Shape, Targets, Texture};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -14,9 +14,20 @@ pub(super) struct GpuState {
     gpu: Arc<Gpu>,
     program: Option<Targets>,
     preview: Option<Targets>,
+    /// Program frames kept on the GPU (see `Output::Frame`).
+    frames: FramePool,
     /// Uploaded rasters by address; the `Arc` keeps the address from being reused.
     rasters: HashMap<usize, (Arc<Raster>, Texture, u64)>,
     renders: u64,
+}
+
+/// Where a render goes.
+pub(super) enum Output<'a> {
+    /// Read back into this buffer.
+    Buffer(&'a mut PixelBufferMut),
+    /// Kept on the GPU as an NV12 frame of this size, read back only if
+    /// someone reads its pixels. Needs `Gpu::nv12_frames`.
+    Frame(u32, u32),
 }
 
 /// What a layer is drawn with.
@@ -37,13 +48,15 @@ impl GpuState {
             gpu,
             program: None,
             preview: None,
+            frames: FramePool::default(),
             rasters: HashMap::new(),
             renders: 0,
         }
     }
 
     /// Same contract as the CPU path of `render_mix`: `first`, then `second`
-    /// on top at `opacity`, or `first` fading to black at `opacity`.
+    /// on top at `opacity`, or `first` fading to black at `opacity`. Returns
+    /// the frame for `Output::Frame`, `None` inside for `Output::Buffer`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render(
         &mut self,
@@ -52,12 +65,16 @@ impl GpuState {
         second: Option<&[Layer]>,
         opacity: f32,
         preview: bool,
-        out: &mut PixelBufferMut,
+        out: Output<'_>,
         bt601: bool,
         video_range: bool,
-    ) -> Option<()> {
+    ) -> Option<Option<PixelBuffer>> {
         self.renders += 1;
-        let (tw, th) = (out.width() as f32, out.height() as f32);
+        let size = match &out {
+            Output::Buffer(b) => (b.width() as u32, b.height() as u32),
+            Output::Frame(w, h) => (*w, *h),
+        };
+        let (tw, th) = (size.0 as f32, size.1 as f32);
         let (skip, color) = background(first, canvas);
         let mut drawn: Vec<(&Layer, f32)> = first[skip..].iter().map(|l| (l, 1.0)).collect();
         if let Some(second) = second {
@@ -147,9 +164,24 @@ impl GpuState {
         } else {
             &mut self.program
         };
-        let done = self
-            .gpu
-            .render(targets, color, &quads, out, bt601, video_range);
+        let done = match out {
+            Output::Buffer(out) => self
+                .gpu
+                .render(targets, color, &quads, out, bt601, video_range)
+                .map(|()| None),
+            Output::Frame(..) => self
+                .gpu
+                .render_frame(
+                    targets,
+                    color,
+                    &quads,
+                    size,
+                    bt601,
+                    video_range,
+                    &mut self.frames,
+                )
+                .map(Some),
+        };
         let renders = self.renders;
         self.rasters
             .retain(|_, (_, _, last)| renders - *last <= KEEP_RENDERS);
