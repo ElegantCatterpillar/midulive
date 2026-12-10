@@ -125,16 +125,17 @@ impl VideoEncoder {
         let worker = std::thread::Builder::new()
             .name("midulive-mf-encode".into())
             .spawn(move || {
-                let mut encoder = match mf::VideoEncoder::new(&settings) {
-                    Ok(encoder) => {
-                        let _ = ready_tx.send(Ok(encoder.hardware()));
-                        encoder
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e.to_string()));
-                        return;
-                    }
-                };
+                let mut encoder =
+                    match mf::VideoEncoder::with_gpu(&settings, platform::d3d::shared()) {
+                        Ok(encoder) => {
+                            let _ = ready_tx.send(Ok(encoder.hardware()));
+                            encoder
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    };
                 let mut out = Output {
                     sink,
                     track,

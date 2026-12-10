@@ -3,8 +3,10 @@
 //! events) and falls back to the software one (synchronous).
 
 use crate::cv::{PixelBuffer, Plane};
+use crate::d3d::Gpu;
 use std::mem::ManuallyDrop;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Variant::VARIANT;
@@ -367,19 +369,34 @@ pub struct VideoEncoder {
     width: u32,
     height: u32,
     hardware: bool,
+    /// The device frames are handed over on, when the encoder takes them as
+    /// Direct3D 11 surfaces.
+    d3d: Option<(Arc<Gpu>, IMFDXGIDeviceManager)>,
 }
 
 impl VideoEncoder {
     /// The hardware encoder when asked for and available, else the software one.
     pub fn new(s: &VideoSettings) -> Result<Self, Error> {
+        Self::with_gpu(s, None)
+    }
+
+    /// Like `new`, but a hardware encoder that accepts Direct3D 11 surfaces
+    /// of `gpu` takes its frames there, without a copy to CPU memory.
+    pub fn with_gpu(s: &VideoSettings, gpu: Option<Arc<Gpu>>) -> Result<Self, Error> {
         startup()?;
         if s.hardware {
-            match Self::open(s, true) {
+            if let Some(gpu) = gpu {
+                match Self::open(s, true, Some(gpu)) {
+                    Ok(encoder) => return Ok(encoder),
+                    Err(e) => log::info!("Hardware video encoder without GPU frames: {e}"),
+                }
+            }
+            match Self::open(s, true, None) {
                 Ok(encoder) => return Ok(encoder),
                 Err(e) => log::info!("No hardware video encoder, using software: {e}"),
             }
         }
-        Self::open(s, false)
+        Self::open(s, false, None)
     }
 
     /// `true` when the hardware encoder is in use.
@@ -387,7 +404,37 @@ impl VideoEncoder {
         self.hardware
     }
 
-    fn open(s: &VideoSettings, hardware: bool) -> Result<Self, Error> {
+    /// `true` when frames go to the encoder as GPU surfaces.
+    pub fn gpu_input(&self) -> bool {
+        self.d3d.is_some()
+    }
+
+    /// Hands `gpu`'s device to `mft`, which must accept Direct3D 11.
+    fn share_device(
+        mft: &IMFTransform,
+        gpu: Arc<Gpu>,
+    ) -> Result<(Arc<Gpu>, IMFDXGIDeviceManager), Error> {
+        // SAFETY: plain attribute reads, object creation and messages on live objects.
+        unsafe {
+            if mft
+                .GetAttributes()?
+                .GetUINT32(&MF_SA_D3D11_AWARE)
+                .unwrap_or(0)
+                == 0
+            {
+                return Err(Error::from_hresult(MF_E_UNSUPPORTED_D3D_TYPE));
+            }
+            let mut token = 0;
+            let mut manager = None;
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let manager = manager.ok_or_else(invalid)?;
+            manager.ResetDevice(gpu.device(), token)?;
+            mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
+            Ok((gpu, manager))
+        }
+    }
+
+    fn open(s: &VideoSettings, hardware: bool, gpu: Option<Arc<Gpu>>) -> Result<Self, Error> {
         let format = if s.hevc {
             MFVideoFormat_HEVC
         } else {
@@ -400,6 +447,8 @@ impl VideoEncoder {
             format,
             hardware,
         )?;
+        // The device goes in before the media types, which may depend on it.
+        let d3d = gpu.map(|gpu| Self::share_device(&mft, gpu)).transpose()?;
         let codec = mft.cast::<ICodecAPI>().ok();
         if let Some(codec) = &codec {
             // Best effort: encoders support different subsets of these properties.
@@ -477,6 +526,7 @@ impl VideoEncoder {
             width: s.width,
             height: s.height,
             hardware,
+            d3d,
         })
     }
 
@@ -503,17 +553,17 @@ impl VideoEncoder {
         if keyframe && let Some(codec) = &self.codec {
             set(codec, CODECAPI_AVEncVideoForceKeyFrame, VARIANT::from(1u32));
         }
-        let (w, h) = (self.width as usize, self.height as usize);
-        let lock = frame.lock_read().ok_or_else(invalid)?;
-        let (luma, chroma) = (
-            lock.plane(0).ok_or_else(invalid)?,
-            lock.plane(1).ok_or_else(invalid)?,
-        );
-        let sample = filled_sample(w * h + w * h.div_ceil(2), |dst| {
-            let (y_dst, uv_dst) = dst.split_at_mut(w * h);
-            scale_plane(y_dst, w, &luma, 1);
-            scale_plane(uv_dst, w.div_ceil(2), &chroma, 2);
-        })?;
+        let sample = match &self.d3d {
+            Some((gpu, _)) => self.surface_sample(gpu, frame)?,
+            None => {
+                let mut sample = None;
+                self.nv12(frame, |len, fill| {
+                    sample = Some(filled_sample(len, fill)?);
+                    Ok(())
+                })?;
+                sample.ok_or_else(invalid)?
+            }
+        };
         // SAFETY: valid sample.
         unsafe {
             sample.SetSampleTime(time)?;
@@ -523,6 +573,61 @@ impl VideoEncoder {
         self.transform.push(&sample, &mut out)?;
         self.transform.pull(&mut out)?;
         Ok(out)
+    }
+
+    /// Writes `frame` as contiguous NV12 of the encoder's size: `fill` gets
+    /// the length and a writer for a buffer of that length.
+    fn nv12(
+        &self,
+        frame: &PixelBuffer,
+        fill: impl FnOnce(usize, &mut dyn FnMut(&mut [u8])) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let lock = frame.lock_read().ok_or_else(invalid)?;
+        let (luma, chroma) = (
+            lock.plane(0).ok_or_else(invalid)?,
+            lock.plane(1).ok_or_else(invalid)?,
+        );
+        fill(w * h + w * h.div_ceil(2), &mut |dst| {
+            let (y_dst, uv_dst) = dst.split_at_mut(w * h);
+            scale_plane(y_dst, w, &luma, 1);
+            scale_plane(uv_dst, w.div_ceil(2), &chroma, 2);
+        })
+    }
+
+    /// A sample holding `frame` in a texture of `gpu`. An NV12 frame of the
+    /// encoder's size already on `gpu` is copied there; any other is
+    /// converted on the CPU and uploaded.
+    fn surface_sample(&self, gpu: &Gpu, frame: &PixelBuffer) -> Result<IMFSample, Error> {
+        let size = (self.width, self.height);
+        // A copy, because the pooled frame is drawn again while the encoder
+        // may still hold the sample.
+        let texture = frame
+            .gpu_image()
+            .filter(|image| image.size() == size)
+            .and_then(|image| gpu.copy_texture(image));
+        let texture: ID3D11Texture2D = match texture {
+            Some(texture) => texture,
+            None => {
+                let mut texture = None;
+                self.nv12(frame, |len, write| {
+                    let mut data = vec![0; len];
+                    write(&mut data);
+                    texture = gpu.upload_nv12(size, &data);
+                    Ok(())
+                })?;
+                texture.ok_or_else(invalid)?
+            }
+        };
+        // SAFETY: plain object creation on a live texture of the encoder's device.
+        unsafe {
+            let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &texture, 0, false)?;
+            let length = buffer.cast::<IMF2DBuffer>()?.GetContiguousLength()?;
+            buffer.SetCurrentLength(length)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buffer)?;
+            Ok(sample)
+        }
     }
 
     /// Everything the encoder still holds (end of stream).
@@ -751,6 +856,56 @@ mod tests {
                 assert_keyframe_first(&out);
             }
         }
+    }
+
+    #[test]
+    fn hardware_encoders_take_gpu_frames_without_a_readback() {
+        let Some(gpu) = crate::d3d::shared().filter(|gpu| gpu.nv12_frames()) else {
+            eprintln!("skipped: no NV12 render targets on this device");
+            return;
+        };
+        let mut encoder = match VideoEncoder::with_gpu(&settings(false, true), Some(gpu.clone())) {
+            Ok(encoder) if encoder.gpu_input() => encoder,
+            _ => {
+                eprintln!("skipped: no hardware encoder that takes Direct3D 11 surfaces");
+                return;
+            }
+        };
+        let cpu = PixelBufferMut::new(
+            320,
+            180,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            ColorMatrix::Bt709,
+        )
+        .unwrap()
+        .into_shared();
+        let (mut targets, mut pool) = (None, crate::d3d::FramePool::default());
+        let mut frames = Vec::new();
+        let mut out = Vec::new();
+        for i in 0..10 {
+            // Odd frames come from the CPU and are uploaded.
+            let frame = if i % 2 == 0 {
+                let color = 0x102030 * (i as u32 + 1);
+                let frame = gpu
+                    .render_frame(&mut targets, color, &[], (320, 180), false, true, &mut pool)
+                    .unwrap();
+                frames.push(frame.clone());
+                frame
+            } else {
+                cpu.clone()
+            };
+            out.extend(
+                encoder
+                    .encode(&frame, i * 333_333, 333_333, i == 0)
+                    .unwrap(),
+            );
+        }
+        out.extend(encoder.finish().unwrap());
+        assert_keyframe_first(&out);
+        assert!(
+            frames.iter().all(|frame| !frame.has_cpu_copy()),
+            "no frame was read back"
+        );
     }
 
     #[test]
