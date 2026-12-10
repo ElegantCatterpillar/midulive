@@ -240,10 +240,6 @@ pub fn run(args: &[String]) -> i32 {
     if chat_ms.is_some() && let Some(path) = value_of("--snapshot") {
         save_png(engine.preview_frame(preview_canvas), &path.replace(".png", "-antes.png"));
     }
-    // Windows has no HEVC encoder yet: record in H.264.
-    if cfg!(windows) {
-        config.output.record_codec = crate::config::RecordCodec::H264;
-    }
     let path = match engine.start_record(&config) {
         Ok(path) => path,
         Err(e) => {
