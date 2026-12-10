@@ -385,7 +385,9 @@ impl VideoEncoder {
     pub fn with_gpu(s: &VideoSettings, gpu: Option<Arc<Gpu>>) -> Result<Self, Error> {
         startup()?;
         if s.hardware {
-            if let Some(gpu) = gpu {
+            // Frames are uploaded into NV12 textures the device must be
+            // able to create, which `nv12_frames` checks.
+            if let Some(gpu) = gpu.filter(|gpu| gpu.nv12_frames()) {
                 match Self::open(s, true, Some(gpu)) {
                     Ok(encoder) => return Ok(encoder),
                     Err(e) => log::info!("Hardware video encoder without GPU frames: {e}"),

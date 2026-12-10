@@ -1132,6 +1132,13 @@ impl Gpu {
             );
         }
         drop(p);
+        // Nothing is read back here, so nothing else would notice a lost
+        // device; without this the frame would look fine and be garbage.
+        // SAFETY: plain query on a live device.
+        if let Err(e) = unsafe { self.device.GetDeviceRemovedReason() } {
+            log::warn!("Direct3D 11 device lost: {}", e.message());
+            return None;
+        }
         let matrix = if bt601 {
             ColorMatrix::Bt601
         } else {
