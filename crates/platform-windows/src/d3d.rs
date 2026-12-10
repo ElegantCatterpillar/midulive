@@ -11,7 +11,8 @@ use crate::cv::formats::{
     kCVPixelFormatType_OneComponent8,
 };
 use crate::cv::{PixelBuffer, PixelBufferMut};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
@@ -177,17 +178,51 @@ struct Params {
     src: [i32; 4],
 }
 
-/// The shared device, or `None` when Direct3D 11 is unavailable.
+/// How long `shared` waits before trying again to create a device.
+const RETRY: Duration = Duration::from_secs(5);
+
+struct Cache {
+    gpu: Option<Arc<Gpu>>,
+    tried: Option<Instant>,
+}
+
+static CACHE: Mutex<Cache> = Mutex::new(Cache {
+    gpu: None,
+    tried: None,
+});
+
+/// The shared device, or `None` when Direct3D 11 is unavailable. A failed
+/// creation is tried again at most every few seconds.
 pub fn shared() -> Option<Arc<Gpu>> {
-    static GPU: OnceLock<Option<Arc<Gpu>>> = OnceLock::new();
-    GPU.get_or_init(|| match Gpu::new() {
-        Ok(gpu) => Some(Arc::new(gpu)),
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(gpu) = &cache.gpu {
+        return Some(gpu.clone());
+    }
+    if cache.tried.is_some_and(|t| t.elapsed() < RETRY) {
+        return None;
+    }
+    cache.tried = Some(Instant::now());
+    match Gpu::new() {
+        Ok(gpu) => {
+            let gpu = Arc::new(gpu);
+            cache.gpu = Some(gpu.clone());
+            Some(gpu)
+        }
         Err(e) => {
             log::warn!("Direct3D 11 compositor unavailable, using the CPU: {e}");
             None
         }
-    })
-    .clone()
+    }
+}
+
+/// Forgets a device that stopped working (removed or reset), so the next
+/// `shared` creates a new one. Holders of the old device keep their handle.
+pub fn discard(gpu: &Arc<Gpu>) {
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.gpu.as_ref().is_some_and(|g| Arc::ptr_eq(g, gpu)) {
+        cache.gpu = None;
+        cache.tried = None;
+    }
 }
 
 pub struct Gpu {
@@ -802,6 +837,18 @@ mod tests {
         assert_eq!(luma.data[7], 235);
         let chroma = lock.plane_mut(1).unwrap();
         assert!(chroma.data[..4].iter().all(|&c| c == 128));
+    }
+
+    #[test]
+    fn discarded_devices_are_replaced() {
+        let first = shared().expect("Direct3D 11 or WARP");
+        discard(&first);
+        let second = shared().expect("a new device");
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(
+            Arc::ptr_eq(&second, &shared().unwrap()),
+            "the new device is kept"
+        );
     }
 
     #[test]

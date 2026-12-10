@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chat::{CHAT_EXIT, CHAT_RADIUS, ChatPose};
 
@@ -114,6 +114,8 @@ struct Fx {
 const FULL_REGION: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 /// Consecutive failed GPU renders before the compositor stays on the CPU.
 const GPU_FAILURES: u32 = 3;
+/// How long the compositor stays on the CPU before trying the GPU again.
+const GPU_RETRY: Duration = Duration::from_secs(5);
 
 /// Where a frame is rendered: the program output (full canvas, for the
 /// encoder) or the preview (exact on-screen size).
@@ -190,6 +192,8 @@ pub struct Compositor {
     gpu: Option<compose_gpu::GpuState>,
     /// Consecutive GPU renders that failed.
     gpu_failures: u32,
+    /// When the GPU was last set up or given up; retried after `GPU_RETRY`.
+    gpu_retry: Instant,
 }
 
 struct ChatCard {
@@ -226,6 +230,7 @@ impl Compositor {
             twitch_preview_only: false,
             gpu: platform::d3d::shared().map(compose_gpu::GpuState::new),
             gpu_failures: 0,
+            gpu_retry: Instant::now(),
         }
     }
 
@@ -762,6 +767,14 @@ impl Compositor {
         let video_range = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         // The GPU path converts to NV12 in 2x2 blocks; other sizes stay on the CPU.
         let even = w >= 2 && h >= 2 && w % 2 == 0 && h % 2 == 0;
+        if self.gpu.is_none() && self.gpu_retry.elapsed() >= GPU_RETRY {
+            self.gpu_retry = Instant::now();
+            self.gpu = platform::d3d::shared().map(compose_gpu::GpuState::new);
+            if self.gpu.is_some() {
+                self.gpu_failures = 0;
+                log::info!("Direct3D 11 compositor available again");
+            }
+        }
         if let Some(gpu) = self.gpu.as_mut().filter(|_| even) {
             let preview = matches!(target, Target::Preview(..));
             let bt601 = matrix == ColorMatrix::Bt601;
@@ -784,9 +797,13 @@ impl Compositor {
             self.gpu_failures += 1;
             if self.gpu_failures >= GPU_FAILURES {
                 log::warn!(
-                    "Direct3D 11 render failed repeatedly; compositing on the CPU from now on"
+                    "Direct3D 11 render failed repeatedly; compositing on the CPU and retrying later"
                 );
-                self.gpu = None;
+                // A removed or reset device never recovers: get a new one.
+                if let Some(gpu) = self.gpu.take() {
+                    platform::d3d::discard(gpu.device());
+                }
+                self.gpu_retry = Instant::now();
             } else {
                 log::warn!("Direct3D 11 render failed; compositing this frame on the CPU");
             }
@@ -1510,6 +1527,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gpu_is_retried_after_a_delay() {
+        let layers = mixed_scene();
+        let mut comp = compositor(160, 90);
+        comp.gpu = None;
+        comp.gpu_retry = Instant::now();
+        comp.render_mix(&layers, None, 1.0, Target::Program)
+            .unwrap();
+        assert!(comp.gpu.is_none(), "no retry before the delay");
+        comp.gpu_retry = Instant::now().checked_sub(GPU_RETRY).unwrap();
+        comp.render_mix(&layers, None, 1.0, Target::Program)
+            .unwrap();
+        assert!(comp.gpu.is_some(), "the GPU path is back");
     }
 
     #[test]

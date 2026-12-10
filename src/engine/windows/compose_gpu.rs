@@ -27,6 +27,11 @@ enum Source {
 }
 
 impl GpuState {
+    /// The device this state renders with.
+    pub(super) fn device(&self) -> &Arc<Gpu> {
+        &self.gpu
+    }
+
     pub(super) fn new(gpu: Arc<Gpu>) -> Self {
         Self {
             gpu,
