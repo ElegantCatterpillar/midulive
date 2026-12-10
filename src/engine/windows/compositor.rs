@@ -112,6 +112,8 @@ struct Fx {
 }
 
 const FULL_REGION: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+/// Consecutive failed GPU renders before the compositor stays on the CPU.
+const GPU_FAILURES: u32 = 3;
 
 /// Where a frame is rendered: the program output (full canvas, for the
 /// encoder) or the preview (exact on-screen size).
@@ -186,6 +188,8 @@ pub struct Compositor {
     twitch_preview_only: bool,
     /// Direct3D 11 path; `None` draws on the CPU.
     gpu: Option<compose_gpu::GpuState>,
+    /// Consecutive GPU renders that failed.
+    gpu_failures: u32,
 }
 
 struct ChatCard {
@@ -221,6 +225,7 @@ impl Compositor {
             twitch_layers: Vec::new(),
             twitch_preview_only: false,
             gpu: platform::d3d::shared().map(compose_gpu::GpuState::new),
+            gpu_failures: 0,
         }
     }
 
@@ -755,7 +760,9 @@ impl Compositor {
         let mut out = pool.as_ref()?.next_mut()?;
         let canvas = (self.canvas.0 as f32, self.canvas.1 as f32);
         let video_range = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-        if let Some(gpu) = &mut self.gpu {
+        // The GPU path converts to NV12 in 2x2 blocks; other sizes stay on the CPU.
+        let even = w >= 2 && h >= 2 && w % 2 == 0 && h % 2 == 0;
+        if let Some(gpu) = self.gpu.as_mut().filter(|_| even) {
             let preview = matches!(target, Target::Preview(..));
             let bt601 = matrix == ColorMatrix::Bt601;
             let drawn = gpu.render(
@@ -769,10 +776,20 @@ impl Compositor {
                 video_range,
             );
             if drawn.is_some() {
+                self.gpu_failures = 0;
                 return Some(out.into_shared());
             }
-            log::warn!("Direct3D 11 render failed; compositing on the CPU from now on");
-            self.gpu = None;
+            // One failure may be transient (a resize, a busy driver); this
+            // frame goes to the CPU and only repeated failures turn the GPU off.
+            self.gpu_failures += 1;
+            if self.gpu_failures >= GPU_FAILURES {
+                log::warn!(
+                    "Direct3D 11 render failed repeatedly; compositing on the CPU from now on"
+                );
+                self.gpu = None;
+            } else {
+                log::warn!("Direct3D 11 render failed; compositing this frame on the CPU");
+            }
         }
         let (tw, th) = (w as usize, h as usize);
         self.rgb.resize(tw * th * 3, 0);

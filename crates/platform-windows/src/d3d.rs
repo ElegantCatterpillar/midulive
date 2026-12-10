@@ -468,7 +468,14 @@ impl Gpu {
         stride: usize,
     ) -> Option<ID3D11ShaderResourceView> {
         let rows = size.1 as usize;
-        if size.0 == 0 || rows == 0 || data.len() < stride * (rows - 1) {
+        let bytes = match format {
+            DXGI_FORMAT_R8_UNORM => 1,
+            DXGI_FORMAT_R8G8_UNORM => 2,
+            _ => 4,
+        };
+        // Direct3D reads `rows - 1` strides plus one full last row.
+        let row = size.0 as usize * bytes;
+        if row == 0 || rows == 0 || stride < row || data.len() < stride * (rows - 1) + row {
             return None;
         }
         let texture = self.texture(
@@ -619,7 +626,7 @@ impl Gpu {
         video_range: bool,
     ) -> Option<()> {
         let size = (out.width() as u32, out.height() as u32);
-        if size.0 < 2 || size.1 < 2 {
+        if size.0 < 2 || size.1 < 2 || size.0 % 2 != 0 || size.1 % 2 != 0 {
             return None;
         }
         if targets.as_ref().is_none_or(|t| t.size != size) {
@@ -731,8 +738,15 @@ impl Gpu {
             ctx.CopyResource(&t.chroma_read, &t.chroma);
 
             let mut lock = out.lock()?;
-            for (index, staging, bytes) in [(0, &t.luma_read, 1), (1, &t.chroma_read, 2)] {
+            for (index, staging, bytes, scale) in
+                [(0, &t.luma_read, 1, 1), (1, &t.chroma_read, 2, 2)]
+            {
                 let plane = lock.plane_mut(index)?;
+                // The staging texture is exactly this size; never read past it.
+                let expected = (size.0 / scale, size.1 / scale);
+                if (plane.width as u32, plane.height as u32) != expected {
+                    return None;
+                }
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                     .inspect_err(|e| log::warn!("Map failed: {}", e.message()))
@@ -788,5 +802,28 @@ mod tests {
         assert_eq!(luma.data[7], 235);
         let chroma = lock.plane_mut(1).unwrap();
         assert!(chroma.data[..4].iter().all(|&c| c == 128));
+    }
+
+    #[test]
+    fn short_uploads_are_refused() {
+        let gpu = shared().expect("Direct3D 11 or WARP");
+        assert!(gpu.upload_premultiplied(4, 2, &[0; 31]).is_none());
+        assert!(gpu.upload_premultiplied(4, 2, &[0; 32]).is_some());
+    }
+
+    #[test]
+    fn odd_sizes_are_refused() {
+        let gpu = shared().expect("Direct3D 11 or WARP");
+        let mut targets = None;
+        let mut out = nv12(7, 4, false);
+        assert!(
+            gpu.render(&mut targets, 0, &[], &mut out, false, true)
+                .is_none()
+        );
+        let mut out = nv12(8, 3, false);
+        assert!(
+            gpu.render(&mut targets, 0, &[], &mut out, false, true)
+                .is_none()
+        );
     }
 }

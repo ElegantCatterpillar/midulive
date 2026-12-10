@@ -62,14 +62,28 @@ impl GpuState {
         // Upload first, so the quads can borrow every texture at once.
         let mut frames = Vec::new();
         let mut sources = Vec::with_capacity(drawn.len());
+        // A layer that cannot be uploaded fails the whole call, so the CPU
+        // path draws the frame instead of publishing it without that layer.
         for &(layer, _) in &drawn {
             sources.push(match &layer.content {
                 Content::Color(c) => Some(Source::Color(*c)),
-                Content::Frame(frame) => self.gpu.upload_frame(frame).map(|t| {
-                    frames.push(t);
-                    Source::Frame(frames.len() - 1)
-                }),
-                Content::Raster(raster) => self.raster(raster).map(Source::Raster),
+                Content::Frame(frame) => {
+                    let Some(texture) = self.gpu.upload_frame(frame) else {
+                        log::warn!("Direct3D 11 could not upload a frame");
+                        return None;
+                    };
+                    frames.push(texture);
+                    Some(Source::Frame(frames.len() - 1))
+                }
+                // An empty image draws nothing, as on the CPU.
+                Content::Raster(raster) if raster.width == 0 || raster.height == 0 => None,
+                Content::Raster(raster) => {
+                    let Some(key) = self.raster(raster) else {
+                        log::warn!("Direct3D 11 could not upload an image");
+                        return None;
+                    };
+                    Some(Source::Raster(key))
+                }
             });
         }
 
@@ -139,9 +153,6 @@ impl GpuState {
 
     /// The uploaded texture of `raster`, uploading it on first use.
     fn raster(&mut self, raster: &Arc<Raster>) -> Option<usize> {
-        if raster.width == 0 || raster.height == 0 {
-            return None;
-        }
         let key = Arc::as_ptr(raster) as usize;
         if let Some(entry) = self.rasters.get_mut(&key) {
             entry.2 = self.renders;
