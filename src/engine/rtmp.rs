@@ -15,6 +15,13 @@ const CONTROL_READS_PER_POLL: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_DEADLINE: Duration = Duration::from_secs(15);
 
+// Números de transacción de los comandos con los que se empieza a publicar.
+const CONNECT_TXN: f64 = 1.0;
+const RELEASE_STREAM_TXN: f64 = 2.0;
+const FC_PUBLISH_TXN: f64 = 3.0;
+const CREATE_STREAM_TXN: f64 = 4.0;
+const PUBLISH_TXN: f64 = 5.0;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RtmpUrl {
     pub tls: bool,
@@ -493,18 +500,19 @@ impl RtmpClient {
         if hevc {
             props.push(("fourCcList".to_string(), Amf::StrictArray(vec![Amf::str("hvc1")])));
         }
-        client.send_command(0, &[Amf::str("connect"), Amf::Number(1.0), Amf::Object(props)])?;
-        client.wait_result(1.0).context(tr("El servidor rechazó la conexión", "The server rejected the connection"))?;
+        client.send_command(0, &[Amf::str("connect"), Amf::Number(CONNECT_TXN), Amf::Object(props)])?;
+        client.wait_result(CONNECT_TXN).context(tr("El servidor rechazó la conexión", "The server rejected the connection"))?;
 
         let key_amf = Amf::str(key);
-        client.send_command(0, &[Amf::str("releaseStream"), Amf::Number(2.0), Amf::Null, key_amf.clone()])?;
-        client.send_command(0, &[Amf::str("FCPublish"), Amf::Number(3.0), Amf::Null, key_amf.clone()])?;
-        client.send_command(0, &[Amf::str("createStream"), Amf::Number(4.0), Amf::Null])?;
-        let result = client.wait_result(4.0).context(tr("No se pudo crear el stream", "Could not create the stream"))?;
+        client.send_command(0, &[Amf::str("releaseStream"), Amf::Number(RELEASE_STREAM_TXN), Amf::Null, key_amf.clone()])?;
+        client.send_command(0, &[Amf::str("FCPublish"), Amf::Number(FC_PUBLISH_TXN), Amf::Null, key_amf.clone()])?;
+        client.send_command(0, &[Amf::str("createStream"), Amf::Number(CREATE_STREAM_TXN), Amf::Null])?;
+        let result =
+            client.wait_result(CREATE_STREAM_TXN).context(tr("No se pudo crear el stream", "Could not create the stream"))?;
         client.stream_id = result.get(3).and_then(Amf::as_f64).unwrap_or(1.0) as u32;
 
         let sid = client.stream_id;
-        client.send_command(sid, &[Amf::str("publish"), Amf::Number(5.0), Amf::Null, key_amf, Amf::str("live")])?;
+        client.send_command(sid, &[Amf::str("publish"), Amf::Number(PUBLISH_TXN), Amf::Null, key_amf, Amf::str("live")])?;
         client.wait_publish_start().context(tr(
             "El servidor rechazó la publicación (¿clave incorrecta?)",
             "The server rejected publishing (wrong key?)",
@@ -654,6 +662,10 @@ impl RtmpClient {
             for msg in self.read_messages_blocking()? {
                 if let Some(cmd) = self.handle_control(&msg)? {
                     let matched = matches(&cmd)?;
+                    if is_legacy_call_error(&cmd) {
+                        log::warn!("RTMP: error en releaseStream/FCPublish ignorado ({})", describe_status(&cmd));
+                        continue;
+                    }
                     check_fatal_status(&cmd)?;
                     if matched {
                         found = Some(cmd);
@@ -784,6 +796,14 @@ fn describe_status(cmd: &[Amf]) -> String {
     let code = info.and_then(|i| i.get("code")).and_then(Amf::as_str).unwrap_or("error");
     let desc = info.and_then(|i| i.get("description")).and_then(Amf::as_str).unwrap_or("");
     if desc.is_empty() { code.to_string() } else { format!("{code}: {desc}") }
+}
+
+/// `_error` en respuesta a releaseStream o FCPublish: son comandos heredados de
+/// Flash Media Server que muchos servidores no implementan y que no hacen falta
+/// para publicar; lo que cuenta es la respuesta a createStream y publish.
+fn is_legacy_call_error(cmd: &[Amf]) -> bool {
+    cmd.first().and_then(Amf::as_str) == Some("_error")
+        && cmd.get(1).and_then(Amf::as_f64).is_some_and(|txn| txn == RELEASE_STREAM_TXN || txn == FC_PUBLISH_TXN)
 }
 
 fn check_fatal_status(cmd: &[Amf]) -> Result<()> {
@@ -927,6 +947,48 @@ mod tests {
         received.resize(expected.len(), 0);
         peer.read_exact(&mut received).unwrap();
         assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn legacy_publish_call_errors_do_not_abort_the_connection() {
+        let (mut client, mut peer) = loopback_client();
+        let mut wire = Vec::new();
+        let failed = Amf::Object(vec![
+            ("level".to_string(), Amf::str("error")),
+            ("code".to_string(), Amf::str("NetConnection.Call.Failed")),
+        ]);
+        for txn in [RELEASE_STREAM_TXN, FC_PUBLISH_TXN] {
+            let mut body = Vec::new();
+            for v in [Amf::str("_error"), Amf::Number(txn), Amf::Null, failed.clone()] {
+                v.encode(&mut body);
+            }
+            write_chunks(&mut wire, 3, 20, 0, 0, &body, 128);
+        }
+        let mut body = Vec::new();
+        for v in [Amf::str("_result"), Amf::Number(CREATE_STREAM_TXN), Amf::Null, Amf::Number(1.0)] {
+            v.encode(&mut body);
+        }
+        write_chunks(&mut wire, 3, 20, 0, 0, &body, 128);
+        peer.write_all(&wire).unwrap();
+        let result = client.wait_result(CREATE_STREAM_TXN).unwrap();
+        assert_eq!(result.get(3).and_then(Amf::as_f64), Some(1.0));
+    }
+
+    #[test]
+    fn other_call_errors_still_abort_the_connection() {
+        let (mut client, mut peer) = loopback_client();
+        let mut body = Vec::new();
+        let failed = Amf::Object(vec![
+            ("level".to_string(), Amf::str("error")),
+            ("code".to_string(), Amf::str("NetConnection.Call.Failed")),
+        ]);
+        for v in [Amf::str("_error"), Amf::Number(PUBLISH_TXN), Amf::Null, failed] {
+            v.encode(&mut body);
+        }
+        let mut wire = Vec::new();
+        write_chunks(&mut wire, 3, 20, 0, 0, &body, 128);
+        peer.write_all(&wire).unwrap();
+        assert!(client.wait_publish_start().is_err());
     }
 
     #[test]

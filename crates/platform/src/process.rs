@@ -110,6 +110,18 @@ pub fn sysctl_u64(name: &str) -> Option<u64> {
     }
 }
 
+/// Si sigue en marcha el proceso `pid` (también si es de otro usuario).
+pub fn is_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: la señal 0 no se envía: kill sólo comprueba si el proceso existe
+    // y si se le podría mandar una. `pid` es positivo, así que no apunta a un grupo.
+    let found = unsafe { libc::kill(pid, 0) } == 0;
+    found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 /// Actividad de `NSProcessInfo`: dura lo que el valor.
 pub struct Activity(Retained<ProtocolObject<dyn NSObjectProtocol>>);
 

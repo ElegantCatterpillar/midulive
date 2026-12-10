@@ -30,6 +30,7 @@
 - **Camera background removal** without a green screen, on the Neural Engine.
 - **Recording** to MP4 straight from the stream, no second encode. The file stays playable even if your Mac loses power.
 - **Built for long streams**: adaptive bitrate when your upload struggles, and cameras, mics and captures that recover by themselves.
+- **Updates itself**: when a new version is out, an **Update** button shows up in the title bar. One click downloads it, checks it's signed and notarized, and restarts Midulive on it, showing what's new since the version you had. Never in the middle of a stream.
 - In **English and Spanish**.
 
 ## Light by design

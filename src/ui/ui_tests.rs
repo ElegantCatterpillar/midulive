@@ -977,3 +977,82 @@ fn chat_source_styles(cx: &mut TestAppContext) {
     assert_eq!(feed(&cx).background, ChatBackground::Bubbles);
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
+
+/// El botón «Actualizar» sólo sale con una versión nueva, y se pinta en cada fase.
+#[gpui_kit::test]
+fn update_button_follows_the_updater(cx: &mut TestAppContext) {
+    use super::update::Phase;
+    let (handle, main) = open(cx);
+    let updater = main.read_with(cx, |m, _| m.updater.clone());
+    let shown = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+        gpui_kit::VisualTestContext::from_window(handle, cx).debug_bounds("update-button").is_some()
+    };
+    assert!(!shown(cx), "sin versión nueva no hay botón");
+    updater.update(cx, |u, cx| {
+        u.release = Some(crate::update::Release::sample("99.0.0", "## New\n\n- something\n"));
+        u.phase = Phase::Available;
+        cx.notify();
+    });
+    assert!(shown(cx), "con versión nueva");
+    for phase in [
+        Phase::Downloading(0.42),
+        Phase::Ready(std::path::PathBuf::from("/tmp/Midulive.app")),
+        Phase::Installing,
+        Phase::Failed("sin red".into()),
+    ] {
+        updater.update(cx, |u, cx| {
+            u.phase = phase.clone();
+            cx.notify();
+        });
+        assert!(shown(cx), "{phase:?}");
+    }
+    updater.update(cx, |u, cx| {
+        u.phase = Phase::Idle;
+        cx.notify();
+    });
+    assert!(!shown(cx), "Idle oculta el botón");
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+/// El diálogo de novedades pinta cada versión con sus apartados.
+#[gpui_kit::test]
+fn whats_new_lists_every_version(cx: &mut TestAppContext) {
+    use crate::update::{Changes, Version};
+    let (handle, main) = open(cx);
+    let change = |version: &str, date: Option<&str>, sections: Vec<(&str, Vec<&str>)>| Changes {
+        version: Version::parse(version).unwrap(),
+        page: format!("https://github.com/midudev/midulive/releases/tag/v{version}"),
+        date: date.map(str::to_string),
+        sections: sections
+            .into_iter()
+            .map(|(title, items)| (title.to_string(), items.into_iter().map(str::to_string).collect()))
+            .collect(),
+    };
+    let changes: std::rc::Rc<[Changes]> = vec![
+        change("0.5.0", Some("2026-12-20"), vec![("New", vec!["show what's new after updating"]), ("Fixes", vec!["fix the chat"])]),
+        change("0.4.0", None, vec![("Performance", vec!["lighter preview"])]),
+        change("0.3.1", Some("not a date"), vec![]),
+    ]
+    .into();
+    cx.update_window(handle, |_, window, cx| {
+        super::update::open_whats_new(changes, Version::parse("0.3.0").unwrap(), window, cx);
+        frame(window, cx);
+        assert!(window.has_active_dialog(cx), "se abre el diálogo");
+    })
+    .unwrap();
+    assert!(gpui_kit::VisualTestContext::from_window(handle, cx).debug_bounds("whats-new").is_some());
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+/// Un perfil abierto antes con una versión posterior anota esta sin enseñar nada.
+#[gpui_kit::test]
+fn records_the_version_that_opened_the_profile(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    config.last_version = "99.0.0".into();
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    main.read_with(cx, |m, _| assert_eq!(m.config.last_version, env!("CARGO_PKG_VERSION")));
+    cx.update_window(handle, |_, window, cx| assert!(!window.has_active_dialog(cx))).unwrap();
+    main.update(cx, |m, _| m.engine.shutdown());
+}

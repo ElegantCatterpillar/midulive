@@ -1674,6 +1674,19 @@ pub struct Config {
     /// Los avisos de macOS no salen en las capturas de pantalla ni en el audio
     /// del sistema (Ajustes → General). Activado por defecto.
     pub hide_notifications: bool,
+    /// Buscar versiones nuevas al abrir la app y cada pocas horas (Ajustes →
+    /// General). Activado por defecto; sólo se instalan al pedirlo.
+    pub check_updates: bool,
+    /// Última versión de Midulive que abrió este perfil. Al abrirlo una más
+    /// nueva, enseña las novedades de las que hay en medio.
+    #[serde(default = "version_before_whats_new")]
+    pub last_version: String,
+}
+
+/// Un perfil guardado sin `last_version` viene de una versión que todavía no
+/// lo anotaba: la 0.4.0 o una anterior.
+fn version_before_whats_new() -> String {
+    "0.4.0".into()
 }
 
 /// Un botón extra del ratón y lo que hace.
@@ -1780,6 +1793,9 @@ impl Default for Config {
             youtube_client: YouTubeClient::default(),
             mouse_buttons: Vec::new(),
             hide_notifications: true,
+            check_updates: true,
+            // Un perfil nuevo no tiene novedades que contar.
+            last_version: env!("CARGO_PKG_VERSION").into(),
         }
     }
 }
@@ -2461,6 +2477,9 @@ mod canvas_tests {
         assert_eq!(config.transition, TransitionSettings::default());
         assert!(!config.vertical.enabled && config.output.dynamic_bitrate);
         assert!(config.hide_notifications, "los avisos se ocultan por defecto, también en configuraciones de antes");
+        assert!(config.check_updates, "se buscan versiones nuevas por defecto");
+        assert_eq!(config.last_version, "0.4.0", "un perfil de antes viene de la 0.4.0 o de una anterior");
+        assert_eq!(Config::default().last_version, env!("CARGO_PKG_VERSION"), "uno nuevo, de esta");
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub mod ci;
 pub mod cm;
 pub mod consts;
 pub mod cv;
+pub mod fs;
 pub mod input;
 pub mod iokit;
 pub mod metal;

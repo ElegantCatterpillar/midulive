@@ -141,6 +141,19 @@ pub fn init() {
     install_panic_hook();
 }
 
+/// Escribe lo que quede en la cola. Para antes de `process::exit`, que no
+/// espera al hilo del registro.
+pub fn flush() {
+    if let Some(path) = path()
+        && let Some(pending) = PENDING.get()
+        && let Ok(mut file) = OpenOptions::new().append(true).open(path)
+    {
+        for line in pending.try_iter().take(QUEUE_LINES) {
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+}
+
 /// Deja escrito dónde y por qué ocurrió un pánico antes de capturar la traza
 /// (así queda constancia incluso si falta memoria al capturarla).
 fn install_panic_hook() {

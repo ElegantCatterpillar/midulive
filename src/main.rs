@@ -20,6 +20,7 @@ mod logging;
 mod obs_import;
 mod selftest;
 mod twitch;
+mod update;
 mod youtube;
 mod ui;
 
@@ -59,6 +60,11 @@ fn main() {
         platform::process::sysctl_string("machdep.cpu.brand_string").unwrap_or_default(),
     );
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == update::FINISH_FLAG) {
+        let code = update::finish(&args);
+        logging::flush();
+        std::process::exit(code);
+    }
     if args.iter().any(|a| a == "--import-obs") {
         std::process::exit(obs_import::cli(&args));
     }

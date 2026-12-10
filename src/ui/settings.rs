@@ -1521,6 +1521,7 @@ impl SettingsView {
         let language = m.config.ui.language;
         let languages = crate::i18n::Language::ALL.iter().map(|l| (l.label().to_string(), *l)).collect();
         let hide_notifications = m.config.hide_notifications;
+        let check_updates = m.config.check_updates;
         v_flex()
             .gap_6()
             .child(group(
@@ -1542,6 +1543,17 @@ impl SettingsView {
                         Switch::new("hide-notifications")
                             .checked(hide_notifications)
                             .on_change(on(main, |m, on: &bool, _, cx| m.set_hide_notifications(*on, cx))),
+                        cx,
+                    )),
+                    cfg!(target_os = "macos").then(|| row(
+                        tr("Buscar actualizaciones", "Check for updates"),
+                        Some(tr(
+                            "Al abrir la app y cada 6 horas. Si hay una versión nueva, sale un botón para instalarla arriba a la derecha; nunca se instala sola.",
+                            "When the app opens and every 6 hours. If there's a new version, a button to install it shows up at the top right; it never installs on its own.",
+                        )),
+                        Switch::new("check-updates")
+                            .checked(check_updates)
+                            .on_change(on(main, |m, on: &bool, _, cx| m.set_check_updates(*on, cx))),
                         cx,
                     )),
                 ]

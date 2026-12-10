@@ -121,6 +121,28 @@ pub enum Body<'a> {
 }
 
 pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) -> Result<Response> {
+    fetch(method, url, headers, body, MAX_RESPONSE, &mut |_, _| {})
+}
+
+/// Descarga grande (p. ej. una versión nueva de la app) de hasta `max` bytes.
+/// `progress(recibido, total)` se llama tras cada lectura del cuerpo final (el
+/// de después de las redirecciones); `total` es `None` si el servidor no lo dice.
+pub fn download_with_progress(url: &str, max: usize, progress: &mut dyn FnMut(usize, Option<usize>)) -> Result<Vec<u8>> {
+    let resp = fetch("GET", url, &[], Body::None, max, progress)?;
+    if !resp.ok() {
+        bail!("{}", trf!("Descarga fallida ({}): {url}", "Download failed ({}): {url}", resp.status));
+    }
+    Ok(resp.body)
+}
+
+fn fetch(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Body,
+    max: usize,
+    progress: &mut dyn FnMut(usize, Option<usize>),
+) -> Result<Response> {
     let (content_type, payload) = match body {
         Body::None => (None, Vec::new()),
         Body::Form(text) => (Some("application/x-www-form-urlencoded"), text.into_bytes()),
@@ -162,7 +184,7 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) ->
         let (resp, location) = loop {
             if parsed_head.is_none() {
                 if let Some(h) = parse_head(&buf)? {
-                    if h.content_length.is_some_and(|len| len > MAX_RESPONSE) {
+                    if h.content_length.is_some_and(|len| len > max) {
                         bail!("{}", tr("Respuesta demasiado grande", "Response too large"));
                     }
                     parsed_head = Some(h);
@@ -170,20 +192,24 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) ->
                     bail!("{}", tr("Cabeceras HTTP demasiado grandes", "HTTP headers too large"));
                 }
             }
-            if let Some(h) = &parsed_head
-                && let Some(response) = finish_response(h, &buf)?
-            {
-                break (response, h.location.clone());
+            if let Some(h) = &parsed_head {
+                if h.location.is_none() {
+                    let got = buf.len() - h.body_start;
+                    progress(h.content_length.map_or(got, |total| got.min(total)), h.content_length);
+                }
+                if let Some(response) = finish_response(h, &buf, max)? {
+                    break (response, h.location.clone());
+                }
             }
-            if buf.len() > MAX_RESPONSE + 64 * 1024 {
+            if buf.len() > max + 64 * 1024 {
                 bail!("{}", tr("Respuesta demasiado grande", "Response too large"));
             }
             match stream.read(&mut chunk) {
-                Ok(0) => break (parse_response_eof(&buf)?, parsed_head.and_then(|h| h.location)),
+                Ok(0) => break (parse_response_eof(&buf, max)?, parsed_head.and_then(|h| h.location)),
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
                 // Muchos servidores cierran sin close_notify: es el fin del cuerpo.
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    break (parse_response_eof(&buf)?, parsed_head.and_then(|h| h.location));
+                    break (parse_response_eof(&buf, max)?, parsed_head.and_then(|h| h.location));
                 }
                 Err(e) => return Err(e).with_context(|| trf!("Error leyendo de {host}", "Error reading from {host}")),
             }
@@ -237,14 +263,14 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>> {
     Ok(Some(Head { status, body_start: end + 4, content_length, chunked, location }))
 }
 
-fn finish_response(head: &Head, buf: &[u8]) -> Result<Option<Response>> {
+fn finish_response(head: &Head, buf: &[u8], max: usize) -> Result<Option<Response>> {
     let rest = &buf[head.body_start..];
     // 1xx, 204 y 304 no llevan cuerpo.
     if head.status == 204 || head.status == 304 || (100..200).contains(&head.status) {
         return Ok(Some(Response { status: head.status, body: Vec::new() }));
     }
     if head.chunked {
-        return Ok(decode_chunked(rest)?.map(|body| Response { status: head.status, body }));
+        return Ok(decode_chunked(rest, max)?.map(|body| Response { status: head.status, body }));
     }
     match head.content_length {
         Some(len) if rest.len() >= len => Ok(Some(Response { status: head.status, body: rest[..len].to_vec() })),
@@ -256,18 +282,18 @@ fn finish_response(head: &Head, buf: &[u8]) -> Result<Option<Response>> {
 #[cfg(test)]
 fn parse_response(buf: &[u8]) -> Result<Option<Response>> {
     let Some(head) = parse_head(buf)? else { return Ok(None) };
-    finish_response(&head, buf)
+    finish_response(&head, buf, MAX_RESPONSE)
 }
 
-fn parse_response_eof(buf: &[u8]) -> Result<Response> {
+fn parse_response_eof(buf: &[u8], max: usize) -> Result<Response> {
     let head = parse_head(buf)?.ok_or_else(|| anyhow!(tr("La conexión se cerró antes de recibir la respuesta", "The connection closed before the response arrived")))?;
-    if let Some(resp) = finish_response(&head, buf)? {
+    if let Some(resp) = finish_response(&head, buf, max)? {
         return Ok(resp);
     }
     if head.chunked || head.content_length.is_some() {
         bail!("{}", tr("La conexión se cerró a mitad de la respuesta", "The connection closed in the middle of the response"));
     }
-    if buf.len() - head.body_start > MAX_RESPONSE {
+    if buf.len() - head.body_start > max {
         bail!("{}", tr("Respuesta demasiado grande", "Response too large"));
     }
     Ok(Response { status: head.status, body: buf[head.body_start..].to_vec() })
@@ -275,15 +301,15 @@ fn parse_response_eof(buf: &[u8]) -> Result<Response> {
 
 /// Decodifica `Transfer-Encoding: chunked`; `Ok(None)` si falta el último trozo.
 /// Se llama tras cada lectura: sólo copia el cuerpo cuando ya está completo.
-fn decode_chunked(data: &[u8]) -> Result<Option<Vec<u8>>> {
-    let Some(len) = chunked_body(data, None)? else { return Ok(None) };
+fn decode_chunked(data: &[u8], max: usize) -> Result<Option<Vec<u8>>> {
+    let Some(len) = chunked_body(data, max, None)? else { return Ok(None) };
     let mut body = Vec::with_capacity(len);
-    chunked_body(data, Some(&mut body))?;
+    chunked_body(data, max, Some(&mut body))?;
     Ok(Some(body))
 }
 
 /// Recorre los trozos; con `out`, copia su contenido. Devuelve la longitud del cuerpo.
-fn chunked_body(mut data: &[u8], mut out: Option<&mut Vec<u8>>) -> Result<Option<usize>> {
+fn chunked_body(mut data: &[u8], max: usize, mut out: Option<&mut Vec<u8>>) -> Result<Option<usize>> {
     let mut total = 0usize;
     loop {
         let Some(line_end) = data.windows(2).position(|w| w == b"\r\n") else { return Ok(None) };
@@ -304,7 +330,7 @@ fn chunked_body(mut data: &[u8], mut out: Option<&mut Vec<u8>>) -> Result<Option
         }
         total = total
             .checked_add(size)
-            .filter(|&t| t <= MAX_RESPONSE)
+            .filter(|&t| t <= max)
             .ok_or_else(|| anyhow!(tr("Respuesta demasiado grande", "Response too large")))?;
         if let Some(out) = out.as_deref_mut() {
             out.extend_from_slice(&data[..size]);
@@ -354,7 +380,7 @@ mod tests {
         let r = parse_response(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap().unwrap();
         assert_eq!(r.status, 204);
         assert!(parse_response(b"HTTP/1.1 200 OK\r\n\r\n{}").unwrap().is_none());
-        assert_eq!(parse_response_eof(b"HTTP/1.1 200 OK\r\n\r\n{}").unwrap().body, b"{}");
+        assert_eq!(parse_response_eof(b"HTTP/1.1 200 OK\r\n\r\n{}", MAX_RESPONSE).unwrap().body, b"{}");
     }
 
     #[test]
