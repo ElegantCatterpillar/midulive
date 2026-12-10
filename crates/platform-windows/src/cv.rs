@@ -1,10 +1,13 @@
-//! Pixel buffers in CPU memory: the Windows counterpart of the CoreVideo
-//! wrappers. Same method names; a shared buffer is immutable, so reading it
-//! needs no real lock.
+//! Pixel buffers: the Windows counterpart of the CoreVideo wrappers. Same
+//! method names; a shared buffer is immutable, so reading it needs no real
+//! lock. A buffer may live on the GPU (a captured frame); its pixels are then
+//! copied to CPU memory the first time someone reads them.
 
 #![allow(non_upper_case_globals)]
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+use crate::d3d::GpuImage;
 
 /// Four-character pixel format codes, with CoreVideo's names and values.
 #[allow(non_upper_case_globals)]
@@ -41,7 +44,9 @@ struct Inner {
     height: usize,
     format: u32,
     matrix: ColorMatrix,
-    planes: Vec<PlaneBuf>,
+    /// CPU pixels; empty until read back when the frame lives on the GPU.
+    planes: OnceLock<Vec<PlaneBuf>>,
+    gpu: Option<Arc<GpuImage>>,
 }
 
 impl Inner {
@@ -59,11 +64,25 @@ impl Inner {
             }
             _ => return None,
         };
-        Some(Self { width, height, format, matrix, planes })
+        Some(Self { width, height, format, matrix, planes: OnceLock::from(planes), gpu: None })
     }
 
     fn is_planar(&self) -> bool {
-        self.planes.len() > 1
+        matches!(
+            self.format,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange | kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        )
+    }
+
+    /// The CPU pixels, read back from the GPU on first use.
+    fn planes(&self) -> Option<&[PlaneBuf]> {
+        if let Some(planes) = self.planes.get() {
+            return Some(planes);
+        }
+        let image = self.gpu.as_ref()?;
+        let (data, stride) = image.read()?;
+        let plane = PlaneBuf { data, stride, width: self.width, height: self.height };
+        Some(self.planes.get_or_init(|| vec![plane]))
     }
 }
 
@@ -105,8 +124,32 @@ impl PixelBuffer {
         false
     }
 
+    /// `None` when a GPU frame can't be read back.
     pub fn lock_read(&self) -> Option<ReadLock<'_>> {
-        Some(ReadLock { buf: &self.0 })
+        Some(ReadLock { planes: self.0.planes()? })
+    }
+
+    /// A BGRA frame kept in a GPU texture.
+    pub(crate) fn from_gpu(image: Arc<GpuImage>) -> Self {
+        let (width, height) = image.size();
+        PixelBuffer(Arc::new(Inner {
+            width: width as usize,
+            height: height as usize,
+            format: kCVPixelFormatType_32BGRA,
+            matrix: ColorMatrix::Bt709,
+            planes: OnceLock::new(),
+            gpu: Some(image),
+        }))
+    }
+
+    /// The GPU texture holding this frame, if it has one.
+    pub fn gpu_image(&self) -> Option<&Arc<GpuImage>> {
+        self.0.gpu.as_ref()
+    }
+
+    /// Whether the pixels are in CPU memory already.
+    pub fn has_cpu_copy(&self) -> bool {
+        self.0.planes.get().is_some()
     }
 }
 
@@ -134,12 +177,12 @@ pub struct PlaneMut<'a> {
 }
 
 pub struct ReadLock<'a> {
-    buf: &'a Inner,
+    planes: &'a [PlaneBuf],
 }
 
 impl ReadLock<'_> {
     pub fn plane(&self, index: usize) -> Option<Plane<'_>> {
-        let p = self.buf.planes.get(index)?;
+        let p = self.planes.get(index)?;
         Some(Plane { data: &p.data, stride: p.stride, width: p.width, height: p.height })
     }
 }
@@ -176,7 +219,7 @@ pub struct WriteLock<'a> {
 
 impl WriteLock<'_> {
     pub fn plane_mut(&mut self, index: usize) -> Option<PlaneMut<'_>> {
-        let p = self.buf.planes.get_mut(index)?;
+        let p = self.buf.planes.get_mut()?.get_mut(index)?;
         Some(PlaneMut { data: &mut p.data, stride: p.stride, width: p.width, height: p.height })
     }
 }

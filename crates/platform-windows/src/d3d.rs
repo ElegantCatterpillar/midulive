@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM,
     DXGI_SAMPLE_DESC,
 };
-use windows::core::{PCSTR, s};
+use windows::core::{Interface, PCSTR, s};
 
 const SHADERS: &str = r#"
 cbuffer Params : register(b0) {
@@ -241,6 +241,51 @@ struct Pipeline {
     params: ID3D11Buffer,
 }
 
+/// A BGRA frame kept on the GPU, such as a captured screen. Read by the
+/// compositor without leaving the GPU; `read` copies it to CPU memory.
+pub struct GpuImage {
+    gpu: Arc<Gpu>,
+    texture: ID3D11Texture2D,
+    view: ID3D11ShaderResourceView,
+    size: (u32, u32),
+}
+
+// SAFETY: Direct3D 11 resources and views are free-threaded; the only
+// immediate-context use (`read`) goes through the device's lock.
+unsafe impl Send for GpuImage {}
+// SAFETY: as above; the image is never mutated after creation except by GPU
+// copies issued under the device's lock.
+unsafe impl Sync for GpuImage {}
+
+impl std::fmt::Debug for GpuImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuImage")
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+impl GpuImage {
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// Tight BGRA rows and their stride, copied from the GPU.
+    pub(crate) fn read(&self) -> Option<(Vec<u8>, usize)> {
+        self.gpu.read_image(self)
+    }
+}
+
+/// Most textures a capture keeps for reuse.
+const POOLED: usize = 4;
+
+/// Textures that captured frames are copied into, reused once no frame
+/// refers to them any more.
+#[derive(Default)]
+pub struct FramePool {
+    images: Vec<Arc<GpuImage>>,
+}
+
 /// A source uploaded to the GPU.
 pub struct Texture {
     views: [Option<ID3D11ShaderResourceView>; 2],
@@ -363,6 +408,10 @@ impl Gpu {
         let (device, context) = create_device(D3D_DRIVER_TYPE_HARDWARE)
             .or_else(|_| create_device(D3D_DRIVER_TYPE_WARP))
             .map_err(err)?;
+        // Screen capture uses the device from its own threads.
+        let multithread: ID3D11Multithread = context.cast().map_err(err)?;
+        // SAFETY: plain setter on a live context.
+        let _ = unsafe { multithread.SetMultithreadProtected(true) };
         let vs_code = compile(s!("vs_quad"), s!("vs_4_0"))?;
         let ps = |entry| -> Result<ID3D11PixelShader, String> {
             let code = compile(entry, s!("ps_4_0"))?;
@@ -524,9 +573,112 @@ impl Gpu {
         self.view(&texture)
     }
 
-    /// Uploads a frame of any format the app produces.
+    pub fn device(&self) -> &ID3D11Device {
+        &self.device
+    }
+
+    /// Copies the top-left `size` of `source`, a BGRA texture of this device,
+    /// into a pooled texture and wraps it as a frame.
+    pub fn copy_frame(
+        self: &Arc<Self>,
+        source: &ID3D11Texture2D,
+        size: (u32, u32),
+        pool: &mut FramePool,
+    ) -> Option<PixelBuffer> {
+        pool.images
+            .retain(|i| i.size == size && Arc::ptr_eq(&i.gpu, self));
+        // Only the pool refers to an image no frame holds any more.
+        let image = match pool.images.iter().find(|i| Arc::strong_count(i) == 1) {
+            Some(image) => image.clone(),
+            None => {
+                let texture = self.texture(
+                    size,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    D3D11_USAGE_DEFAULT,
+                    D3D11_BIND_SHADER_RESOURCE,
+                    D3D11_CPU_ACCESS_FLAG(0),
+                    None,
+                )?;
+                let image = Arc::new(GpuImage {
+                    gpu: self.clone(),
+                    view: self.view(&texture)?,
+                    texture,
+                    size,
+                });
+                if pool.images.len() < POOLED {
+                    pool.images.push(image.clone());
+                }
+                image
+            }
+        };
+        let area = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: size.0,
+            bottom: size.1,
+            back: 1,
+        };
+        let p = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: both textures belong to this device, are BGRA and hold at
+        // least `size`; the context is used under the lock.
+        unsafe {
+            p.context
+                .CopySubresourceRegion(&image.texture, 0, 0, 0, 0, source, 0, Some(&area));
+        }
+        Some(PixelBuffer::from_gpu(image))
+    }
+
+    fn read_image(&self, image: &GpuImage) -> Option<(Vec<u8>, usize)> {
+        let staging = self.texture(
+            image.size,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_USAGE_STAGING,
+            D3D11_BIND_FLAG(0),
+            D3D11_CPU_ACCESS_READ,
+            None,
+        )?;
+        let (width, height) = (image.size.0 as usize, image.size.1 as usize);
+        let row = width * 4;
+        let mut data = vec![0; row * height];
+        let p = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: both textures belong to this device with the same size and
+        // format; the mapping holds `height` rows of `RowPitch` bytes and is
+        // released before the lock.
+        unsafe {
+            p.context.CopyResource(&staging, &image.texture);
+            p.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .inspect_err(|e| log::warn!("Reading a GPU frame failed: {}", e.message()))
+                .ok()?;
+            for (y, dst) in data.chunks_exact_mut(row).enumerate() {
+                let src = std::slice::from_raw_parts(
+                    mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize),
+                    row,
+                );
+                dst.copy_from_slice(src);
+            }
+            p.context.Unmap(&staging, 0);
+        }
+        Some((data, row))
+    }
+
+    /// Uploads a frame of any format the app produces. A frame already on
+    /// this device is used in place.
     #[allow(non_upper_case_globals)]
     pub fn upload_frame(&self, frame: &PixelBuffer) -> Option<Texture> {
+        if let Some(image) = frame.gpu_image()
+            && std::ptr::eq(Arc::as_ptr(&image.gpu), self)
+        {
+            return Some(Texture {
+                views: [Some(image.view.clone()), None],
+                kind: 1,
+                width: image.size.0,
+                height: image.size.1,
+                flags: 0,
+            });
+        }
         let lock = frame.lock_read()?;
         let p0 = lock.plane(0)?;
         let size = (p0.width as u32, p0.height as u32);
@@ -856,6 +1008,100 @@ mod tests {
         let gpu = shared().expect("Direct3D 11 or WARP");
         assert!(gpu.upload_premultiplied(4, 2, &[0; 31]).is_none());
         assert!(gpu.upload_premultiplied(4, 2, &[0; 32]).is_some());
+    }
+
+    /// An 8x6 BGRA texture whose bytes count up from 0.
+    fn counting_texture(gpu: &Gpu) -> (ID3D11Texture2D, Vec<u8>) {
+        let pixels: Vec<u8> = (0..8 * 6 * 4).map(|i| (i % 251) as u8).collect();
+        let texture = gpu
+            .texture(
+                (8, 6),
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                D3D11_USAGE_DEFAULT,
+                D3D11_BIND_SHADER_RESOURCE,
+                D3D11_CPU_ACCESS_FLAG(0),
+                Some((&pixels, 32)),
+            )
+            .unwrap();
+        (texture, pixels)
+    }
+
+    #[test]
+    fn copied_frames_stay_on_the_gpu_and_read_back() {
+        let gpu = shared().expect("Direct3D 11 or WARP");
+        let (source, pixels) = counting_texture(&gpu);
+        let mut pool = FramePool::default();
+        let frame = gpu.copy_frame(&source, (6, 4), &mut pool).unwrap();
+        assert!(frame.gpu_image().is_some());
+        assert!(!frame.has_cpu_copy(), "no readback until someone reads");
+        assert_eq!((frame.width(), frame.height()), (6, 4));
+        let lock = frame.lock_read().unwrap();
+        let plane = lock.plane(0).unwrap();
+        assert_eq!((plane.width, plane.height), (6, 4));
+        for y in 0..4 {
+            assert_eq!(plane.row(y, 24), &pixels[y * 32..y * 32 + 24], "row {y}");
+        }
+    }
+
+    #[test]
+    fn pooled_textures_are_reused_once_released() {
+        let gpu = shared().expect("Direct3D 11 or WARP");
+        let (source, _) = counting_texture(&gpu);
+        let mut pool = FramePool::default();
+        let raw = |f: &PixelBuffer| f.gpu_image().unwrap().texture.as_raw();
+        let first = gpu.copy_frame(&source, (6, 4), &mut pool).unwrap();
+        let held = raw(&first);
+        let second = gpu.copy_frame(&source, (6, 4), &mut pool).unwrap();
+        assert_ne!(raw(&second), held, "a texture in use is not overwritten");
+        drop(first);
+        let third = gpu.copy_frame(&source, (6, 4), &mut pool).unwrap();
+        assert_eq!(raw(&third), held, "a released texture is reused");
+    }
+
+    #[test]
+    fn gpu_frames_render_like_cpu_frames() {
+        let gpu = shared().expect("Direct3D 11 or WARP");
+        let (source, _) = counting_texture(&gpu);
+        let mut pool = FramePool::default();
+        let on_gpu = gpu.copy_frame(&source, (6, 4), &mut pool).unwrap();
+        let mut copy =
+            PixelBufferMut::new(6, 4, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap();
+        {
+            let read = on_gpu.lock_read().unwrap();
+            let src = read.plane(0).unwrap();
+            let mut lock = copy.lock().unwrap();
+            let dst = lock.plane_mut(0).unwrap();
+            for y in 0..4 {
+                dst.data[y * dst.stride..][..24].copy_from_slice(src.row(y, 24));
+            }
+        }
+        let on_cpu = copy.into_shared();
+        let draw = |frame: &PixelBuffer| {
+            let texture = gpu.upload_frame(frame).unwrap();
+            let quad = Quad {
+                fill: Fill::Texture(&texture),
+                bounds: [0, 0, 6, 4],
+                rect: [0.0, 0.0, 6.0, 4.0],
+                region: [0.0, 0.0, 1.0, 1.0],
+                opacity: 1.0,
+                shape: None,
+            };
+            let mut out = nv12(6, 4, true);
+            gpu.render(&mut None, 0, &[quad], &mut out, false, true)
+                .unwrap();
+            let mut lock = out.lock().unwrap();
+            let planes = (
+                lock.plane_mut(0).unwrap().data.to_vec(),
+                lock.plane_mut(1).unwrap().data.to_vec(),
+            );
+            planes
+        };
+        let fresh = gpu.copy_frame(&source, (6, 4), &mut pool).unwrap();
+        assert_eq!(draw(&fresh), draw(&on_cpu));
+        assert!(
+            !fresh.has_cpu_copy(),
+            "the GPU frame was drawn without a readback"
+        );
     }
 
     #[test]

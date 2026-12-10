@@ -1,5 +1,6 @@
-//! Screen and window capture with Windows.Graphics.Capture. Each frame is
-//! copied from the GPU to CPU memory as BGRA.
+//! Screen and window capture with Windows.Graphics.Capture. With the shared
+//! Direct3D 11 device each frame stays on the GPU; without it, frames are
+//! copied to CPU memory as BGRA.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -41,6 +42,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, Interface, PWSTR};
+
+use crate::cv::PixelBuffer;
+use crate::d3d::{self, FramePool, Gpu};
 
 const MONITORINFOF_PRIMARY: u32 = 1;
 
@@ -254,6 +258,12 @@ pub struct Frame<'a> {
     pub data: &'a [u8],
 }
 
+/// A captured frame: on the GPU when the shared device is in use.
+pub enum Captured<'a> {
+    Cpu(Frame<'a>),
+    Gpu(PixelBuffer),
+}
+
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 const BUFFERS: i32 = 2;
 
@@ -263,7 +273,8 @@ pub struct Session {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     device: ID3D11Device,
-    context: ID3D11DeviceContext,
+    /// The shared device, or the session's own device and context.
+    gpu: Result<(Arc<Gpu>, FramePool), ID3D11DeviceContext>,
     winrt_device: IDirect3DDevice,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
     size: SizeInt32,
@@ -288,7 +299,13 @@ impl Session {
             return Err("Windows.Graphics.Capture is not supported on this system".into());
         }
         let item = capture_item(target)?;
-        let (device, context) = create_device()?;
+        let (device, gpu) = match d3d::shared() {
+            Some(shared) => (shared.device().clone(), Ok((shared, FramePool::default()))),
+            None => {
+                let (device, context) = create_device()?;
+                (device, Err(context))
+            }
+        };
         let dxgi: IDXGIDevice = device.cast().map_err(err)?;
         // SAFETY: `dxgi` is a valid DXGI device.
         let winrt_device: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
@@ -316,7 +333,7 @@ impl Session {
             pool,
             session,
             device,
-            context,
+            gpu,
             winrt_device,
             staging: None,
             size,
@@ -330,7 +347,14 @@ impl Session {
     }
 
     /// Hands the newest frame to `deliver`. `Ok(false)` when nothing new arrived.
-    pub fn next_frame(&mut self, deliver: impl FnOnce(Frame<'_>)) -> Result<bool, String> {
+    /// Fails once the shared device was replaced, so the capture reopens on
+    /// the new one.
+    pub fn next_frame(&mut self, deliver: impl FnOnce(Captured<'_>)) -> Result<bool, String> {
+        if let Ok((gpu, _)) = &self.gpu
+            && !d3d::shared().is_some_and(|current| Arc::ptr_eq(&current, gpu))
+        {
+            return Err("the Direct3D 11 device changed".into());
+        }
         let mut newest = None;
         while let Ok(frame) = self.pool.TryGetNextFrame() {
             newest = Some(frame);
@@ -348,25 +372,39 @@ impl Session {
         unsafe { texture.GetDesc(&mut desc) };
         let width = (content.Width.max(1) as u32).min(desc.Width);
         let height = (content.Height.max(1) as u32).min(desc.Height);
-        let staging = self.staging_for(desc.Width, desc.Height)?;
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: both textures belong to `self.device` and have the same size and
-        // format; the mapping is released before `staging` can be replaced.
-        unsafe {
-            self.context.CopyResource(&staging, &texture);
-            self.context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(err)?;
-            let stride = mapped.RowPitch as usize;
-            let data =
-                std::slice::from_raw_parts(mapped.pData as *const u8, stride * height as usize);
-            deliver(Frame {
-                width,
-                height,
-                stride,
-                data,
-            });
-            self.context.Unmap(&staging, 0);
+        match &mut self.gpu {
+            Ok((gpu, pool)) => {
+                let buffer = gpu
+                    .copy_frame(&texture, (width, height), pool)
+                    .ok_or("copying the frame on the GPU failed")?;
+                deliver(Captured::Gpu(buffer));
+            }
+            Err(context) => {
+                let context = context.clone();
+                let staging = self.staging_for(desc.Width, desc.Height)?;
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                // SAFETY: both textures belong to `self.device` and have the same
+                // size and format; the mapping is released before `staging` can be
+                // replaced.
+                unsafe {
+                    context.CopyResource(&staging, &texture);
+                    context
+                        .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        .map_err(err)?;
+                    let stride = mapped.RowPitch as usize;
+                    let data = std::slice::from_raw_parts(
+                        mapped.pData as *const u8,
+                        stride * height as usize,
+                    );
+                    deliver(Captured::Cpu(Frame {
+                        width,
+                        height,
+                        stride,
+                        data,
+                    }));
+                    context.Unmap(&staging, 0);
+                }
+            }
         }
         drop(frame);
         // The window or display changed size: the pool follows from the next frame on.
@@ -500,19 +538,35 @@ mod tests {
         let mut got = None;
         while got.is_none() && Instant::now() < deadline {
             session
-                .next_frame(|frame| {
-                    assert!(frame.stride >= frame.width as usize * 4);
-                    assert!(
-                        frame.data.len()
-                            >= frame.stride * (frame.height as usize - 1)
-                                + frame.width as usize * 4
-                    );
-                    got = Some((frame.width, frame.height));
+                .next_frame(|captured| match captured {
+                    Captured::Cpu(frame) => {
+                        assert!(frame.stride >= frame.width as usize * 4);
+                        assert!(
+                            frame.data.len()
+                                >= frame.stride * (frame.height as usize - 1)
+                                    + frame.width as usize * 4
+                        );
+                        got = Some((frame.width, frame.height, false));
+                    }
+                    Captured::Gpu(buffer) => {
+                        let lock = buffer.lock_read().expect("the frame reads back");
+                        let plane = lock.plane(0).unwrap();
+                        assert_eq!(
+                            (plane.width, plane.height),
+                            (buffer.width(), buffer.height())
+                        );
+                        got = Some((buffer.width() as u32, buffer.height() as u32, true));
+                    }
                 })
                 .expect("frame reads");
             std::thread::sleep(Duration::from_millis(16));
         }
-        let (width, height) = got.expect("a frame within 3 s");
+        let (width, height, on_gpu) = got.expect("a frame within 3 s");
         assert_eq!((width, height), (primary.width, primary.height));
+        assert_eq!(
+            on_gpu,
+            crate::d3d::shared().is_some(),
+            "frames stay on the GPU when the shared device exists"
+        );
     }
 }

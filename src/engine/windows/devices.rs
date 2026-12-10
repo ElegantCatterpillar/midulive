@@ -253,7 +253,14 @@ fn run(
     }
 }
 
-fn deliver(slot: &FrameSlot, frame: platform::capture::Frame<'_>) {
+fn deliver(slot: &FrameSlot, captured: platform::capture::Captured<'_>) {
+    let frame = match captured {
+        platform::capture::Captured::Gpu(buffer) => {
+            slot.schedule(Instant::now(), buffer);
+            return;
+        }
+        platform::capture::Captured::Cpu(frame) => frame,
+    };
     let row = frame.width as usize * 4;
     let image = bgra_image(frame.width, frame.height, |data, stride| {
         for (y, dst) in data
@@ -530,7 +537,7 @@ fn run_camera(
             let due = busy || last.is_none_or(|t| t.elapsed() >= IDLE_INTERVAL);
             let read = camera.read(|frame| {
                 if due {
-                    deliver(&slot, frame);
+                    deliver(&slot, platform::capture::Captured::Cpu(frame));
                 }
             });
             match read {
