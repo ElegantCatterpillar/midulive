@@ -112,7 +112,7 @@ impl KeyframeClock {
             return false;
         }
         let fps = u64::from(tick.fps.max(1));
-        let gop_ticks = (fps * u64::from(keyframe_sec.clamp(1, 10))).max(1);
+        let gop_ticks = (fps * u64::from(keyframe_sec.max(1))).max(1);
         let gop = tick.index / gop_ticks;
         let scheduled = std::mem::replace(&mut state.last_gop, gop) != gop;
         let now = std::mem::take(&mut state.now);
@@ -383,7 +383,7 @@ fn settings(cfg: &VideoEncoderConfig) -> VideoSettings {
         // encoder only adds one if a second more passes without any (e.g. the
         // canvas stops composing): with its own count, each quality would put
         // it on a different frame.
-        gop: fps.saturating_mul(cfg.keyframe_sec.clamp(1, 10) + 1),
+        gop: fps.saturating_mul(cfg.keyframe_sec.max(1) + 1),
         profile: match cfg.profile {
             _ if hevc => 1, // Main 4:2:0 8-bit.
             H264Profile::Baseline => 66,
@@ -773,6 +773,19 @@ mod tests {
         // A recovery waits for the next GOP when it is close.
         clock.request(KeyframeNeed::Recovery);
         assert!(!clock.decide(tick(61), 2));
+    }
+
+    #[test]
+    fn keyframe_intervals_above_ten_seconds_are_kept() {
+        let clock = KeyframeClock::new();
+        let tick = |index| FrameTick {
+            index,
+            fps: 30,
+            align: 1,
+        };
+        assert!(clock.decide(tick(0), 20));
+        assert!(!clock.decide(tick(300), 20), "no keyframe at 10 s");
+        assert!(clock.decide(tick(600), 20), "the next GOP starts at 20 s");
     }
 
     fn config() -> VideoEncoderConfig {
