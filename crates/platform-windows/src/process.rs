@@ -1,11 +1,17 @@
 //! Process information and thread scheduling.
 
-use windows::Win32::Foundation::FILETIME;
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, GetProcessTimes, SetThreadPriority, THREAD_PRIORITY,
-    THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows::Win32::System::Power::{
+    PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired, PowerRequestSystemRequired, PowerSetRequest,
 };
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::SystemServices::POWER_REQUEST_CONTEXT_VERSION;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, GetProcessTimes, POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT,
+    REASON_CONTEXT_0, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+    THREAD_PRIORITY_TIME_CRITICAL,
+};
+use windows::core::PWSTR;
 
 /// Runs `work` on its own thread named `name`, catching panics.
 pub fn spawn_detached(name: &str, work: impl FnOnce() + Send + 'static) {
@@ -79,13 +85,93 @@ pub fn sysctl_u64(name: &str) -> Option<u64> {
 }
 
 /// Keeps the system (and, if asked, the display) awake while it lives.
-/// TODO(windows): PowerCreateRequest / PowerSetRequest. For now it only records the request.
+///
+/// Holds a Windows power request: the system does not go to idle sleep while
+/// it is set, and with `keep_display` the display stays on too. Dropping it
+/// clears the request. If Windows refuses the request, the activity holds
+/// nothing and the failure is logged.
 pub struct Activity {
-    _keep_display: bool,
+    request: Option<HANDLE>,
+    system: bool,
+    display: bool,
 }
 
+// SAFETY: a power request handle is a kernel handle; any thread may set,
+// clear or close it.
+unsafe impl Send for Activity {}
+unsafe impl Sync for Activity {}
+
 impl Activity {
-    pub fn begin(keep_display: bool, _reason: &str) -> Self {
-        Self { _keep_display: keep_display }
+    pub fn begin(keep_display: bool, reason: &str) -> Self {
+        let mut text: Vec<u16> = reason.encode_utf16().chain(std::iter::once(0)).collect();
+        let context = REASON_CONTEXT {
+            Version: POWER_REQUEST_CONTEXT_VERSION,
+            Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+            Reason: REASON_CONTEXT_0 { SimpleReasonString: PWSTR(text.as_mut_ptr()) },
+        };
+        // SAFETY: `context` and the string it points to live until the call returns;
+        // Windows copies the reason.
+        let request = match unsafe { PowerCreateRequest(&context) } {
+            Ok(handle) => handle,
+            Err(e) => {
+                log::warn!("Could not create a power request: {e}");
+                return Self { request: None, system: false, display: false };
+            }
+        };
+        // SAFETY: `request` is the live handle created above.
+        let set = |kind| match unsafe { PowerSetRequest(request, kind) } {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("Could not set power request {kind:?}: {e}");
+                false
+            }
+        };
+        let system = set(PowerRequestSystemRequired);
+        let display = keep_display && set(PowerRequestDisplayRequired);
+        Self { request: Some(request), system, display }
+    }
+
+    /// Whether the system is kept out of idle sleep.
+    pub fn keeps_system(&self) -> bool {
+        self.system
+    }
+
+    /// Whether the display is kept on.
+    pub fn keeps_display(&self) -> bool {
+        self.display
+    }
+}
+
+impl Drop for Activity {
+    fn drop(&mut self) {
+        let Some(request) = self.request.take() else {
+            return;
+        };
+        // SAFETY: `request` is the handle created in `begin`; it is cleared and closed once.
+        unsafe {
+            if self.display {
+                let _ = PowerClearRequest(request, PowerRequestDisplayRequired);
+            }
+            if self.system {
+                let _ = PowerClearRequest(request, PowerRequestSystemRequired);
+            }
+            let _ = CloseHandle(request);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activity_keeps_the_system_awake_and_the_display_only_when_asked() {
+        let system_only = Activity::begin(false, "test: system only");
+        assert!(system_only.keeps_system());
+        assert!(!system_only.keeps_display());
+
+        let with_display = Activity::begin(true, "test: system and display");
+        assert!(with_display.keeps_system());
+        assert!(with_display.keeps_display());
     }
 }
