@@ -918,7 +918,10 @@ impl BrowserSource {
             } else {
                 url.to_string()
             };
-            return Some(format!("file://{path}"));
+            // Windows paths (`C:\Users\...`) become `/C:/Users/...`, the form a file URL expects.
+            let path = path.replace('\\', "/");
+            let slash = if path.starts_with('/') { "" } else { "/" };
+            return Some(format!("file://{slash}{path}"));
         }
         if url.contains("://") || url.starts_with("about:") || url.starts_with("data:") {
             return Some(url.to_string());
@@ -2468,6 +2471,7 @@ mod canvas_tests {
         assert_eq!(url("http://localhost:3000"), Some("http://localhost:3000".into()));
         assert_eq!(url("/Users/yo/overlay.html"), Some("file:///Users/yo/overlay.html".into()));
         assert!(url("~/overlay.html").unwrap().starts_with("file:///"));
+        assert!(!url("~/overlay.html").unwrap().contains('\\'), "las rutas de Windows llevan /");
     }
 
     #[test]
