@@ -525,6 +525,8 @@ impl Engine {
     /// Crea el motor y arranca el hilo de composición. Devuelve también el canal
     /// que avisa a la UI de que hay un frame de preview nuevo.
     pub fn new(config: &Config) -> (Self, async_channel::Receiver<()>) {
+        // Antes de abrir ninguna captura: la primera ya sale sin los avisos.
+        super::devices::set_hide_notifications(config.hide_notifications);
         let (preview_tx, preview_rx) = async_channel::bounded(1);
         let vertical = config.vertical.enabled.then_some((config.vertical.width, config.vertical.height));
         let inner = Arc::new(Inner {
@@ -661,6 +663,12 @@ impl Engine {
         if let Some(source) = Arc::make_mut(&mut scene).sources.iter_mut().find(|s| s.id == id) {
             source.set_geometry(canvas, rect, crop);
         }
+    }
+
+    /// Oculta (o deja de ocultar) los avisos de macOS en las capturas de pantalla
+    /// y del audio del sistema. Las que están en marcha se reabren al momento.
+    pub fn set_hide_notifications(&self, on: bool) {
+        super::devices::set_hide_notifications(on);
     }
 
     pub fn set_transition(&self, transition: TransitionSettings) {

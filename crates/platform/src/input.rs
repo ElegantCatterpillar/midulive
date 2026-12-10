@@ -163,3 +163,12 @@ unsafe extern "C-unwind" fn tap_callback(
 pub fn has_permission() -> bool {
     CGPreflightPostEventAccess()
 }
+
+/// Panel de Accesibilidad de Ajustes del Sistema.
+pub const PERMISSION_SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+
+/// Pide el permiso de Accesibilidad. macOS sólo muestra su aviso la primera
+/// vez, pero así Midulive sale en la lista del panel aunque se quitara de ella.
+pub fn request_permission() {
+    CGRequestPostEventAccess();
+}

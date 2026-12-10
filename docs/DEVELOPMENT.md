@@ -11,7 +11,7 @@ cargo test                   # tests, including UI tests in a headless window (r
 ./scripts/release.sh 0.2.0   # publish a release (see below)
 ```
 
-`bundle.sh` signs with the first code-signing identity in your keychain (or `MIDULIVE_SIGN_IDENTITY`), so macOS keeps camera, mic and screen permissions between builds. If Midulive is open, the new build is installed as soon as you quit it.
+`bundle.sh` signs with the **Developer ID Application** certificate in your keychain, or else the first code-signing identity (or `MIDULIVE_SIGN_IDENTITY`), so macOS keeps camera, mic and screen permissions between builds. If Midulive is open, the new build is installed as soon as you quit it.
 
 ## Platform credentials
 
@@ -31,20 +31,34 @@ Environment variables with the same names work too, at build time or at run time
 ## Releases
 
 ```sh
-./scripts/release.sh 0.2.0       # set the version, commit "chore(release): v0.2.0" and push
+./scripts/release.sh 0.2.0       # build, sign, notarize and publish v0.2.0
 ./scripts/release.sh --dry-run   # only build and zip the current version in dist/
 ```
 
-The release commit triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds the app on a macOS runner, tags `vX.Y.Z` and publishes the GitHub release with `Midulive-X.Y.Z-macos-arm64.zip`, its SHA-256 and notes grouped from the conventional commits since the previous tag. The Action needs the `MIDULIVE_TWITCH_CLIENT_ID` repository secret (and, optionally, `MIDULIVE_YOUTUBE_CLIENT_ID` / `MIDULIVE_YOUTUBE_CLIENT_SECRET`).
+Releases are built and signed on the maintainer's Mac. No signing certificate or notarization key is stored on GitHub, and no CI builds releases.
 
-Builds from the Action are ad-hoc signed and not notarized; the release notes explain how to open them. Locally, `scripts/package.sh` (behind `--dry-run`) signs with the hardened runtime, notarizes and staples when there is a **Developer ID Application** certificate in the keychain and a notarytool profile in `MIDULIVE_NOTARY_PROFILE` (`xcrun notarytool store-credentials`).
+`release.sh` commits `chore(release): v0.2.0` and runs `scripts/package.sh`, which signs the app with the hardened runtime, notarizes it and staples the ticket. It then pushes the commit with the tag `v0.2.0` and creates the GitHub release with `Midulive-X.Y.Z-macos-arm64.zip`, its SHA-256 and notes grouped from the conventional commits since the previous tag. Last, it points the Homebrew cask in [midudev/homebrew-tap](https://github.com/midudev/homebrew-tap) (`Casks/midulive.rb`) to the new version and its SHA-256. If anything fails before the push, it undoes the release commit.
+
+It needs, on that Mac:
+
+- The **Developer ID Application** certificate, with its private key, in the login keychain.
+- notarytool credentials in the keychain, saved once from an App Store Connect API key of the same team (the `.p8` can be deleted afterwards):
+
+  ```sh
+  xcrun notarytool store-credentials midulive --key AuthKey_XXXXXXXXXX.p8 --key-id XXXXXXXXXX --issuer <issuer-id>
+  ```
+
+  To use another profile name, set `MIDULIVE_NOTARY_PROFILE`.
+- `MIDULIVE_TWITCH_CLIENT_ID` in `.env.local` (see above), and `gh` signed in with push access to `midudev/homebrew-tap`.
+
+Without the certificate or the profile, `--dry-run` still builds an ad-hoc signed app, but `release.sh` refuses to publish it.
 
 ## Website
 
-[`web/`](../web) is the site at [midu.live](https://midu.live): plain HTML, CSS and JS, served by a static-assets Cloudflare Worker ([`web/wrangler.jsonc`](../web/wrangler.jsonc)). Cloudflare's Git integration (Workers Builds) publishes it on every push to `main` that touches `web/`. Preview it with any static server and publish it by hand with:
+[`web/`](../web) is the site at [midu.live](https://midu.live): plain HTML, CSS and JS, served by a static-assets Cloudflare Worker ([`web/cloudflare.config.ts`](../web/cloudflare.config.ts)). Cloudflare's Git integration (Workers Builds) publishes it on every push to `main` that touches `web/`. Preview it with any static server and publish it by hand with:
 
 ```sh
-cd web && npx wrangler deploy   # set CLOUDFLARE_ACCOUNT_ID if your login has several accounts
+cd web && npx cf deploy .   # set CLOUDFLARE_ACCOUNT_ID if your login has several accounts
 ```
 
 ## Diagnostics

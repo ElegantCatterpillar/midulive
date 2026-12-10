@@ -4,6 +4,7 @@
 //! [--resync] resincroniza dos veces durante la emisión de prueba.
 //! [--chat MS] añade la fuente «Chat» con un mensaje cada MS milisegundos (0 = sin mensajes).
 //! [--browser URL] [--effects] [--remove-bg] [--vertical] [--transition] [--snapshot RUTA.png]
+//! [--show-notifications] captura la pantalla sin ocultar los avisos de macOS.
 
 use crate::config::{Config, Destination, EncoderKind, Platform, Scene, Source, SourceKind};
 use crate::engine::Engine;
@@ -25,6 +26,8 @@ pub fn run(args: &[String]) -> i32 {
     config.output.record_dir = std::env::temp_dir().join("midulive-selftest").to_string_lossy().to_string();
     config.audio.mic_enabled = false;
     config.audio.system_enabled = false;
+    // Para comparar el coste de ocultar los avisos de macOS en la captura.
+    config.hide_notifications = !args.iter().any(|a| a == "--show-notifications");
     if args.iter().any(|a| a == "--hevc") {
         config.output.encoder = EncoderKind::HevcHardware;
     }

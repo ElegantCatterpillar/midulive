@@ -1119,6 +1119,7 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .text_color(muted)
                             .child(tr(

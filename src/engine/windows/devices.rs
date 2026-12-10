@@ -23,6 +23,10 @@ pub fn request_screen_permission() -> bool {
     true
 }
 
+/// Settings → General → "Hide notifications" is macOS only: Windows Graphics
+/// Capture has no per-process filter for screen captures, so this does nothing.
+pub fn set_hide_notifications(_on: bool) {}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DisplayInfo {
     pub id: u32,

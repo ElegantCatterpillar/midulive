@@ -1,3 +1,5 @@
 wrangler.jsonc
 .assetsignore
 .wrangler
+cloudflare.config.ts
+.cloudflare

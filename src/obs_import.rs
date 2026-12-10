@@ -325,6 +325,8 @@ fn platform_for(hint: &str, server: &str) -> Platform {
         Platform::Instagram
     } else if host.contains("tiktok") || hint.contains("tiktok") {
         Platform::TikTok
+    } else if host.ends_with("facebook.com") || hint.contains("facebook") {
+        Platform::Facebook
     } else if host.ends_with("pscp.tv") || hint.contains("twitter") || words.contains(&"x") {
         Platform::X
     } else {
@@ -1487,6 +1489,8 @@ mod tests {
         assert_eq!(platform_for("Salida de X (Twitter)", "rtmp://fr.pscp.tv:80/x"), Platform::X);
         assert_eq!(platform_for("", "rtmp://lhr03.contribute.live-video.net/app"), Platform::Twitch);
         assert_eq!(platform_for("", "rtmps://fa723fc1b171.global-contribute.live-video.net"), Platform::Kick);
+        assert_eq!(platform_for("Facebook Live", "rtmps://live-api-s.facebook.com:443/rtmp/"), Platform::Facebook);
+        assert_eq!(platform_for("", "rtmps://live-api-s.facebook.com:443/rtmp/"), Platform::Facebook);
         assert_eq!(capture_fit((3840.0, 2160.0), (1920.0, 1080.0)), 0.5);
         let ini = Ini::parse("\u{feff}[A]\nk = v\n;c\n[B]\nn=2\nempty=\n");
         assert_eq!((ini.get("A", "k"), ini.num("B", "n"), ini.get("B", "empty")), (Some("v"), Some(2.0), None));

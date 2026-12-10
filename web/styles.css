@@ -370,6 +370,8 @@ canvas {
 
 .hero-copy {
   position: relative;
+  /* Todo el ancho: si no, el comando de Homebrew (que no se parte) lo ensancharía en móvil. */
+  width: 100%;
   max-width: 940px;
 }
 
@@ -427,6 +429,75 @@ h1 {
 .source:hover {
   color: var(--ink);
   border-color: var(--ink);
+}
+
+/* Instalar con Homebrew: el comando y un botón para copiarlo. */
+.brew {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  margin-top: 24px;
+  padding: 4px 4px 4px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.brew code {
+  min-width: 0;
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: none;
+  font: 14px/1.6 ui-monospace, "SF Mono", Menlo, monospace;
+  color: var(--ink);
+}
+
+.brew .prompt {
+  color: var(--muted);
+  user-select: none;
+}
+
+.copy {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color 0.15s, background-color 0.15s;
+}
+
+.copy:hover {
+  color: var(--ink);
+  background: var(--line-soft);
+}
+
+.copy .i-done,
+.copy.done .i-copy {
+  display: none;
+}
+
+.copy.done .i-done {
+  display: block;
+}
+
+.copy.done {
+  color: var(--accent);
+}
+
+.sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .facts {
@@ -731,6 +802,12 @@ h2 {
 
   .hero {
     min-height: clamp(680px, 100svh, 900px);
+  }
+
+  /* El comando no cabe: se desliza, y el borde difuminado indica que sigue. */
+  .brew code {
+    padding-right: 20px;
+    mask-image: linear-gradient(to left, transparent, #000 20px);
   }
 
   .grid {

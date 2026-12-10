@@ -363,6 +363,17 @@ fn renders_main_window_and_every_settings_tab(cx: &mut TestAppContext) {
         })
         .unwrap();
     }
+    // Cada destino desplegado (cuenta, campos y opciones de su plataforma).
+    let ids: Vec<u64> = main.read_with(cx, |m, _| m.config.destinations.iter().map(|d| d.id).collect());
+    for id in ids {
+        cx.update_window(handle, |_, window, cx| {
+            main.update(cx, |m, cx| settings::open_destination(m, id, window, cx));
+            frame(window, cx);
+            assert!(window.has_active_dialog(cx), "ajustes, destino {id}");
+            window.close_dialog(cx);
+        })
+        .unwrap();
+    }
     main.update(cx, |m, _| m.engine.shutdown());
 }
 
@@ -712,6 +723,10 @@ fn status_bar_fps_menu_changes_the_frame_rate(cx: &mut TestAppContext) {
         let eco = m.config.video.eco_preview;
         m.toggle_eco_preview(cx);
         assert_eq!(m.config.video.eco_preview, !eco);
+        assert!(m.config.hide_notifications, "activado por defecto");
+        m.set_hide_notifications(false, cx);
+        assert!(!m.config.hide_notifications);
+        m.set_hide_notifications(true, cx);
         let path = m.engine.start_record(&m.config).unwrap();
         m.set_fps(24, cx);
         assert_eq!(m.config.video.fps, 60, "no cambia mientras se graba");
@@ -859,12 +874,73 @@ fn youtube_client_is_set_from_settings(cx: &mut TestAppContext) {
     })
     .unwrap();
     let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    // Los destinos empiezan plegados: el cliente OAuth está dentro del de YouTube.
+    assert!(cx.debug_bounds("youtube-client-id").is_none());
+    let youtube = main.read_with(&cx, |m, _| m.config.destinations.iter().position(|d| d.platform == Platform::YouTube).unwrap());
+    let row = cx.debug_bounds(format!("settings-dest-{youtube}").leak()).expect("fila de YouTube");
+    cx.simulate_click(row.center(), gpui_kit::Modifiers::default());
+    cx.update(|window, cx| frame(window, cx));
     let input = cx.debug_bounds("youtube-client-id").expect("campo del Client ID");
     cx.simulate_click(input.center(), gpui_kit::Modifiers::default());
     cx.simulate_input("abc.apps");
     main.read_with(&cx, |m, _| assert_eq!(m.config.youtube_client.id, "abc.apps"));
     // Con el Client ID ya se puede conectar (y el formulario se vuelve a pintar).
     cx.update(|window, cx| frame(window, cx));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// En Ajustes → Emisión cada destino es una fila: al pulsarla se despliega, su
+/// interruptor no la despliega y, sin clave, en vez de activarse se despliega.
+#[gpui_kit::test]
+fn settings_destination_rows_expand(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    let kick = config.destinations.iter().position(|d| d.platform == Platform::Kick).unwrap();
+    let twitch = config.destinations.iter().position(|d| d.platform == Platform::Twitch).unwrap();
+    config.destinations[kick].key = "live_x".into();
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open_tab(m, 0, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    // Ajustes va cacheado: un frame sin cambios no vuelve a anotar sus límites.
+    let redraw = |cx: &mut gpui_kit::VisualTestContext| {
+        main.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| frame(window, cx));
+    };
+    let click = |cx: &mut gpui_kit::VisualTestContext, selector: String| {
+        redraw(cx);
+        let bounds = cx.debug_bounds(selector.clone().leak()).unwrap_or_else(|| panic!("{selector}"));
+        cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
+    };
+    // Alto del destino: sólo la fila plegado; la fila y sus campos, desplegado.
+    let height = |cx: &mut gpui_kit::VisualTestContext, ix: usize| {
+        redraw(cx);
+        cx.debug_bounds(format!("settings-dest-block-{ix}").leak()).unwrap_or_else(|| panic!("destino {ix}")).size.height
+    };
+    let collapsed = height(&mut cx, kick);
+    assert_eq!(height(&mut cx, twitch), collapsed, "empiezan plegados");
+
+    // El interruptor de un destino con clave lo activa sin desplegar nada.
+    click(&mut cx, format!("settings-dest-on-{kick}"));
+    main.read_with(&cx, |m, _| assert!(m.config.destinations[kick].enabled));
+    assert_eq!(height(&mut cx, kick), collapsed, "Kick sigue plegado");
+
+    // Sin clave, el interruptor no lo activa: despliega el destino para ponérsela.
+    click(&mut cx, format!("settings-dest-on-{twitch}"));
+    main.read_with(&cx, |m, _| assert!(!m.config.destinations[twitch].enabled));
+    assert!(height(&mut cx, twitch) > collapsed * 3., "Twitch desplegado");
+
+    // Pulsar la fila la pliega; pulsar otra despliega sólo esa.
+    click(&mut cx, format!("settings-dest-{twitch}"));
+    assert_eq!(height(&mut cx, twitch), collapsed, "Twitch plegado");
+    click(&mut cx, format!("settings-dest-{kick}"));
+    assert!(height(&mut cx, kick) > collapsed, "Kick desplegado");
+    click(&mut cx, format!("settings-dest-{twitch}"));
+    assert!(height(&mut cx, twitch) > collapsed, "Twitch desplegado otra vez");
+    assert_eq!(height(&mut cx, kick), collapsed, "y Kick plegado");
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 

@@ -37,3 +37,10 @@ impl MouseButtonHook {
 pub fn has_permission() -> bool {
     true
 }
+
+/// Settings page shown next to the permission notice. The notice never shows on
+/// Windows because `has_permission` is always true.
+pub const PERMISSION_SETTINGS_URL: &str = "ms-settings:mousetouchpad";
+
+/// Nothing to request: Windows has no permission for a mouse hook.
+pub fn request_permission() {}

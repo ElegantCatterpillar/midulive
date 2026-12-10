@@ -57,7 +57,7 @@ SOFTWARE.
 
 ### Platform logos (`resources/platforms`)
 
-YouTube, Twitch, Kick, Instagram, TikTok and X are trademarks of their respective owners. Midulive uses their logos
+YouTube, Twitch, Kick, Instagram, TikTok, X and Facebook are trademarks of their respective owners. Midulive uses their logos
 only to identify each service, and is not affiliated with or endorsed by any of them. Some of the drawings come from
 [Simple Icons](https://simpleicons.org), which publishes them under CC0 1.0.
 

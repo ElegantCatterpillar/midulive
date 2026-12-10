@@ -13,9 +13,10 @@ const ES = {
   destinations: "Destinos",
   live: "En directo",
   title: "Emite en todas partes a la vez.",
-  lead: "Una app nativa de macOS para emitir en YouTube, Twitch, Kick, TikTok, Instagram y X al mismo tiempo. Una sola codificación por hardware, ligera para tu Mac.",
+  lead: "Una app nativa de macOS para emitir en YouTube, Twitch, Kick, TikTok, Instagram, X y Facebook al mismo tiempo. Una sola codificación por hardware, ligera para tu Mac.",
   download: "Descargar para macOS",
   source: "Ver el código",
+  copy: "Copiar el comando de Homebrew",
   version: "Versión",
   requires: "macOS 14 o superior con Apple Silicon",
   free: "Gratis y de código abierto",
@@ -108,6 +109,26 @@ fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers: { Accep
     document.querySelector("[data-version]").textContent = release.tag_name.replace(/^v/, "");
   })
   .catch(() => {});
+
+// Copiar el comando de Homebrew: el icono pasa a un check un momento.
+const copyStatus = document.querySelector("[data-copy-status]");
+for (const button of document.querySelectorAll("[data-copy]")) {
+  let timer;
+  button.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(button.dataset.copy);
+    } catch {
+      return;
+    }
+    button.classList.add("done");
+    copyStatus.textContent = root.lang === "es" ? "Copiado" : "Copied";
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      button.classList.remove("done");
+      copyStatus.textContent = "";
+    }, 1600);
+  });
+}
 
 // Animaciones al hacer scroll: cada bloque entra una sola vez.
 const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;

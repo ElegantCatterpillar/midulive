@@ -2,8 +2,9 @@
 # Compila en release, genera dist/Midulive.app y lo instala en /Applications.
 #
 # La firma usa siempre el mismo certificado para que macOS conserve los permisos
-# (cámara, micrófono, grabación de pantalla) entre versiones. Por defecto toma la
-# primera identidad de firma del llavero; MIDULIVE_SIGN_IDENTITY permite elegir otra.
+# (cámara, micrófono, grabación de pantalla) entre versiones. Por defecto toma el
+# «Developer ID Application» del llavero o, si no hay, la primera identidad de firma;
+# MIDULIVE_SIGN_IDENTITY permite elegir otra.
 # Con firma ad-hoc (sin certificado) los permisos se pierden en cada compilación.
 #
 # Nunca cambia el bundle con Midulive abierta: macOS comprueba la firma de una app
@@ -128,7 +129,11 @@ cp THIRD_PARTY_LICENSES.md "$APP/Contents/Resources/THIRD_PARTY_LICENSES.md"
 # La licencia y sus términos adicionales viajan también con la app (GPL-3.0, secciones 4 y 7).
 cp LICENSE NOTICE.md TRADEMARKS.md "$APP/Contents/Resources/"
 
-IDENTITY=${MIDULIVE_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -n 's/^ *1) \([0-9A-F]\{40\}\) .*/\1/p')}
+# Con varias identidades, Developer ID Application primero: es la de las versiones
+# publicadas, así una compilación local y una release comparten permisos.
+IDENTITIES=$(security find-identity -v -p codesigning)
+DEVID=$(echo "$IDENTITIES" | sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) "Developer ID Application.*/\1/p' | head -1)
+IDENTITY=${MIDULIVE_SIGN_IDENTITY:-${DEVID:-$(echo "$IDENTITIES" | sed -n 's/^ *1) \([0-9A-F]\{40\}\) .*/\1/p')}}
 if [ -z "$IDENTITY" ]; then
 	echo "Aviso: no hay certificado de firma; se usa firma ad-hoc y macOS volverá a pedir los permisos." >&2
 	IDENTITY=-

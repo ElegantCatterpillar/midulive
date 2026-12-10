@@ -1,7 +1,8 @@
 //! Ventana de ajustes: destinos de emisión, codificador, vídeo, audio y grabación.
 
 use super::main_view::{MainView, on};
-use super::palette;
+use super::twitch::lucide;
+use super::{AppIcon, palette};
 use crate::i18n::tr;
 use crate::config::{
     AUDIO_BITRATES, Canvas, Destination, EncoderKind, FRAME_RATES, H264Profile, MouseAction, Platform, RESOLUTIONS,
@@ -10,14 +11,12 @@ use crate::config::{
 };
 use crate::engine::devices::{self, DeviceInfo};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::{DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -32,6 +31,8 @@ struct DestInputs {
 pub struct SettingsView {
     main: Entity<MainView>,
     tab: usize,
+    /// Destino desplegado en Emisión (sólo uno a la vez).
+    expanded: Option<u64>,
     dests: Vec<DestInputs>,
     bitrate: Entity<InputState>,
     vertical_bitrate: Entity<InputState>,
@@ -48,6 +49,15 @@ pub fn open(m: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
 }
 
 pub fn open_tab(m: &mut MainView, tab: usize, window: &mut Window, cx: &mut Context<MainView>) {
+    open_with(m, tab, None, window, cx);
+}
+
+/// Abre Ajustes → Emisión con el destino `id` desplegado (para ponerle la clave).
+pub fn open_destination(m: &mut MainView, id: u64, window: &mut Window, cx: &mut Context<MainView>) {
+    open_with(m, 0, Some(id), window, cx);
+}
+
+fn open_with(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut Window, cx: &mut Context<MainView>) {
     if window.has_active_dialog(cx) {
         return;
     }
@@ -58,51 +68,33 @@ pub fn open_tab(m: &mut MainView, tab: usize, window: &mut Window, cx: &mut Cont
     let live = m.live_signal.clone();
     let view = cx.new(|cx| {
         let mut view = SettingsView::new(main, twitch, youtube, live, &config, window, cx);
-        view.tab = tab.min(TAB_COUNT - 1);
+        view.tab = tab.min(SECTIONS - 1);
+        view.expanded = expanded;
         view
     });
     // La capa del diálogo se reconstruye con cada frame de la ventana (el preview
-    // pinta 30-60 por segundo): pestañas y cuerpo van cacheados y sólo se rehacen al cambiar.
-    let tabs = cx.new(|cx| SettingsTabs { _sub: cx.observe(&view, |_, _, cx| cx.notify()), view: view.clone() });
-    let tabs = cx.new(|_| super::measured::Measured::new(tabs));
-    window.open_dialog(cx, move |dialog, _, cx| {
-        dialog
-            .title(tr("Ajustes", "Settings"))
-            .w(px(780.))
-            .child(
-                v_flex()
-                    .gap_3()
-                    .child(super::measured::Measured::element(&tabs, cx))
-                    .child(AnyView::from(view.clone()).cached(StyleRefinement::default().w_full().h(px(BODY_HEIGHT)))),
-            )
-            .footer(DialogFooter::new().child(DialogClose::new().trigger(|b: Button| b.primary().label(tr("Hecho", "Done")))))
+    // pinta 30-60 por segundo): barra lateral y cuerpo van cacheados y sólo se rehacen al cambiar.
+    let nav = cx.new(|cx| SettingsNav { _sub: cx.observe(&view, |_, _, cx| cx.notify()), view: view.clone() });
+    window.open_dialog(cx, move |dialog, window, _| {
+        // Alto fijo (lo que no cabe se desplaza): al cambiar de sección el diálogo no salta.
+        let height = (window.viewport_size().height - px(80.)).min(px(DIALOG_HEIGHT)).max(px(360.));
+        dialog.w(px(DIALOG_WIDTH)).p_0().child(
+            h_flex()
+                .h(height)
+                .child(AnyView::from(nav.clone()).cached(StyleRefinement::default().flex_none().w(px(NAV_WIDTH)).h_full()))
+                .child(AnyView::from(view.clone()).cached(StyleRefinement::default().flex_1().min_w_0().h_full())),
+        )
     });
 }
 
-/// Pestañas de Ajustes (cacheadas aparte del cuerpo).
-struct SettingsTabs {
-    view: Entity<SettingsView>,
-    _sub: Subscription,
-}
+const SECTIONS: usize = 6;
+const DIALOG_WIDTH: f32 = 880.;
+const DIALOG_HEIGHT: f32 = 640.;
+const NAV_WIDTH: f32 = 208.;
 
-impl Render for SettingsTabs {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = self.view.clone();
-        TabBar::new("settings-tabs")
-            .segmented()
-            .selected_index(self.view.read(cx).tab)
-            .children(tabs().map(|label| Tab::new().label(label)))
-            .on_click(move |ix: &usize, _, cx| {
-                view.update(cx, |this, cx| {
-                    this.tab = *ix;
-                    cx.notify();
-                });
-            })
-    }
-}
-
-/// Pestañas de Ajustes, en el idioma actual.
-fn tabs() -> [&'static str; 6] {
+/// Secciones de Ajustes, en el idioma actual y en el orden de la barra lateral
+/// (`open_tab` recibe su índice).
+fn tabs() -> [&'static str; SECTIONS] {
     [
         tr("Emisión", "Stream"),
         tr("Salida", "Output"),
@@ -112,8 +104,96 @@ fn tabs() -> [&'static str; 6] {
         tr("General", "General"),
     ]
 }
-const TAB_COUNT: usize = 6;
-const BODY_HEIGHT: f32 = 470.;
+
+/// Lo que se ajusta en cada sección, bajo su título.
+fn section_lead(ix: usize) -> &'static str {
+    match ix {
+        0 => tr("Adónde va el directo y con qué clave.", "Where your stream goes, and with which key."),
+        1 => tr("Cómo se codifican el vídeo y el audio de la emisión.", "How the stream's video and audio are encoded."),
+        2 => tr("Resolución, fotogramas y lienzo vertical.", "Resolution, frame rate and the vertical canvas."),
+        3 => tr("Micrófono y sonido del Mac.", "Microphone and Mac sound."),
+        4 => tr("Dónde y con qué calidad se guardan las grabaciones.", "Where recordings go, and at what quality."),
+        _ => tr("Idioma, notificaciones y botones del ratón.", "Language, notifications and mouse buttons."),
+    }
+}
+
+fn section_icon(ix: usize) -> Icon {
+    match ix {
+        0 => AppIcon::Radio.icon(),
+        1 => lucide("settings-2"),
+        2 => AppIcon::Monitor.icon(),
+        3 => AppIcon::Volume.icon(),
+        4 => AppIcon::Record.icon(),
+        _ => lucide("settings"),
+    }
+}
+
+/// Barra lateral de Ajustes (cacheada aparte del cuerpo).
+struct SettingsNav {
+    view: Entity<SettingsView>,
+    _sub: Subscription,
+}
+
+impl Render for SettingsNav {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = self.view.read(cx);
+        let selected = view.tab;
+        let active = view.main.read(cx).config.destinations.iter().filter(|d| d.enabled).count();
+        let theme = cx.theme();
+        // El diálogo tiene las esquinas redondeadas y un borde de 1 px: el fondo las sigue.
+        let radius = theme.radius_lg - px(1.);
+        v_flex()
+            .size_full()
+            .px_3()
+            .pt_5()
+            .pb_4()
+            .gap_0p5()
+            .bg(theme.title_bar)
+            .border_r_1()
+            .border_color(theme.border)
+            .rounded_tl(radius)
+            .rounded_bl(radius)
+            .child(div().px_2().pb_4().text_lg().font_semibold().child(tr("Ajustes", "Settings")))
+            .children((0..SECTIONS).map(|ix| {
+                let on = ix == selected;
+                let view = self.view.clone();
+                h_flex()
+                    .id(("settings-section", ix))
+                    .debug_selector(move || format!("settings-section-{ix}"))
+                    .h(px(34.))
+                    .px_2p5()
+                    .gap_2p5()
+                    .rounded(theme.radius)
+                    .text_sm()
+                    .cursor_pointer()
+                    .map(|el| {
+                        if on {
+                            el.bg(palette::row_selected()).text_color(theme.foreground).font_medium()
+                        } else {
+                            el.text_color(theme.muted_foreground).hover(|s| s.bg(palette::row_hover()).text_color(theme.foreground))
+                        }
+                    })
+                    .child(section_icon(ix).size(px(16.)).text_color(if on { palette::accent() } else { theme.muted_foreground }))
+                    .child(div().flex_1().child(tabs()[ix]))
+                    // Destinos activos: se ve de un vistazo adónde saldría el directo.
+                    .when(ix == 0 && active > 0, |el| {
+                        el.child(
+                            div()
+                                .px_1p5()
+                                .rounded_full()
+                                .bg(palette::ok().opacity(0.14))
+                                .text_xs()
+                                .font_medium()
+                                .text_color(palette::ok())
+                                .child(active.to_string()),
+                        )
+                    })
+                    .on_click(move |_, _, cx| view.update(cx, |this, cx| this.set_tab(ix, cx)))
+            }))
+            .child(div().flex_1())
+            .child(div().px_2().text_xs().text_color(theme.muted_foreground).child(concat!("Midulive ", env!("CARGO_PKG_VERSION"))))
+    }
+}
 
 impl SettingsView {
     fn new(
@@ -214,6 +294,7 @@ impl SettingsView {
         let mut this = Self {
             main,
             tab: 0,
+            expanded: None,
             dests: Vec::new(),
             bitrate,
             vertical_bitrate,
@@ -308,6 +389,19 @@ impl SettingsView {
         }
     }
 
+    fn set_tab(&mut self, tab: usize, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.tab = tab;
+            cx.notify();
+        }
+    }
+
+    /// Despliega el destino `id` o, si ya lo estaba, lo pliega.
+    fn toggle_dest(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.expanded = if self.expanded == Some(id) { None } else { Some(id) };
+        cx.notify();
+    }
+
     fn add_vertical(&mut self, platform: Platform, window: &mut Window, cx: &mut Context<Self>) {
         let dest = self.main.update(cx, |m, cx| {
             let dest = m.config.add_vertical_destination(platform);
@@ -315,11 +409,14 @@ impl SettingsView {
             dest
         });
         self.add_dest_inputs(&dest, window, cx);
+        // Recién añadido: desplegado, para ponerle la clave.
+        self.expanded = Some(dest.id);
     }
 
     fn add_custom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dest = Destination::new(Platform::Custom);
         self.add_dest_inputs(&dest, window, cx);
+        self.expanded = Some(dest.id);
         self.main.update(cx, |m, cx| {
             m.config.destinations.push(dest);
             m.settings_changed(cx);
@@ -398,20 +495,98 @@ fn choice<T: Clone + PartialEq + 'static>(
         .into_any_element()
 }
 
-fn field(label: &'static str, hint: Option<&'static str>, control: impl IntoElement, cx: &App) -> Div {
+/// Título de un grupo de ajustes, en mayúsculas sobre su tarjeta.
+fn group_title(title: &'static str, cx: &App) -> Div {
+    div().px_1().text_xs().font_semibold().text_color(cx.theme().muted_foreground).child(title.to_uppercase())
+}
+
+/// Tarjeta con una fila por ajuste, separadas por una línea.
+fn card(rows: impl IntoIterator<Item = AnyElement>, cx: &App) -> Div {
     let theme = cx.theme();
+    v_flex().rounded(theme.radius_lg).border_1().border_color(theme.border).bg(palette::panel()).children(
+        rows.into_iter()
+            .enumerate()
+            .map(|(i, row)| div().when(i > 0, |el| el.border_t_1().border_color(theme.border)).child(row)),
+    )
+}
+
+/// Grupo de ajustes: su título y la tarjeta con sus filas.
+fn group(title: &'static str, rows: impl IntoIterator<Item = AnyElement>, cx: &App) -> Div {
+    v_flex().gap_2().child(group_title(title, cx)).child(card(rows, cx))
+}
+
+/// Fila de un ajuste: el nombre y su explicación a la izquierda, el control a la derecha.
+fn row(label: impl Into<SharedString>, hint: Option<&'static str>, control: impl IntoElement, cx: &App) -> AnyElement {
     h_flex()
-        .items_start()
-        .gap_4()
-        .py_1p5()
-        .child(
-            v_flex()
-                .w(px(210.))
-                .flex_none()
-                .child(div().text_sm().child(label))
-                .when_some(hint, |el, hint| el.child(div().text_xs().text_color(theme.muted_foreground).child(hint))),
-        )
-        .child(div().flex_1().min_w_0().child(control))
+        .gap_6()
+        .px_4()
+        .py_3()
+        .min_h(px(52.))
+        .child(row_label(label, hint, cx).flex_1())
+        .child(h_flex().flex_none().max_w(px(340.)).justify_end().child(control))
+        .into_any_element()
+}
+
+/// Fila de un ajuste con un control ancho (una ruta, por ejemplo): va debajo del nombre.
+fn row_stacked(label: impl Into<SharedString>, hint: Option<&'static str>, control: impl IntoElement, cx: &App) -> AnyElement {
+    v_flex().gap_2p5().px_4().py_3().child(row_label(label, hint, cx)).child(control).into_any_element()
+}
+
+fn row_label(label: impl Into<SharedString>, hint: Option<&'static str>, cx: &App) -> Div {
+    v_flex()
+        .min_w_0()
+        .gap_0p5()
+        .child(div().text_sm().child(label.into()))
+        .when_some(hint, |el, hint| el.child(div().text_xs().text_color(cx.theme().muted_foreground).child(hint)))
+}
+
+/// Campo con su nombre encima, dentro de un destino desplegado.
+fn labeled(label: &'static str, control: impl IntoElement, cx: &App) -> Div {
+    v_flex()
+        .gap_1p5()
+        .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child(label))
+        .child(control)
+}
+
+/// Nota bajo un grupo.
+fn footnote(text: impl Into<SharedString>, cx: &App) -> Div {
+    div().px_1().text_xs().text_color(cx.theme().muted_foreground).child(text.into())
+}
+
+/// Estado de un destino: listo, le falta la clave o está sin configurar.
+fn dest_status(dest: &Destination, cx: &App) -> (&'static str, Hsla) {
+    if dest.is_configured() {
+        (tr("Listo", "Ready"), palette::ok())
+    } else if dest.server.trim().is_empty() {
+        (tr("Sin configurar", "Not set up"), cx.theme().muted_foreground)
+    } else {
+        (tr("Falta la clave", "Missing key"), palette::warn())
+    }
+}
+
+/// Etiqueta pequeña de una opción activa en un destino (modo prueba, Enhanced Broadcasting).
+fn tag(text: &'static str, color: Hsla) -> Div {
+    div().px_1p5().py_0p5().rounded(px(4.)).bg(color.opacity(0.14)).text_xs().font_medium().text_color(color).child(text)
+}
+
+/// Lienzo que recibe un destino, con su icono.
+fn canvas_chip(canvas: Canvas, cx: &App) -> Div {
+    let muted = cx.theme().muted_foreground;
+    let icon = match canvas {
+        Canvas::Main => AppIcon::Monitor.icon(),
+        Canvas::Vertical => AppIcon::Smartphone.icon(),
+    };
+    h_flex()
+        .flex_none()
+        .gap_1()
+        .px_1p5()
+        .py_0p5()
+        .rounded(px(4.))
+        .bg(cx.theme().muted)
+        .text_xs()
+        .text_color(muted)
+        .child(icon.size(px(12.)).text_color(muted))
+        .child(canvas.label())
 }
 
 #[derive(Clone, Copy)]
@@ -547,14 +722,18 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
 }
 
 fn notice(text: &'static str, cx: &App) -> Div {
-    div()
+    h_flex()
+        .gap_2()
         .px_3()
-        .py_2()
-        .rounded(cx.theme().radius)
-        .bg(palette::warn().opacity(0.12))
+        .py_2p5()
+        .rounded(cx.theme().radius_lg)
+        .border_1()
+        .border_color(palette::warn().opacity(0.25))
+        .bg(palette::warn().opacity(0.08))
         .text_color(palette::warn())
         .text_xs()
-        .child(text)
+        .child(Icon::new(IconName::TriangleAlert).size(px(14.)).flex_none())
+        .child(div().flex_1().child(text))
 }
 
 impl SettingsView {
@@ -563,173 +742,62 @@ impl SettingsView {
         let m = main.read(cx);
         let auto_reconnect = m.config.output.auto_reconnect;
         let dests: Vec<Destination> = m.config.destinations.clone();
-        let twitch = m.twitch.clone();
-        let youtube = m.youtube.clone();
-        let twitch_connected = m.config.twitch.is_some();
-        let first_twitch = m.config.primary_destination(Platform::Twitch).map(|d| d.id);
         let first_youtube = m.config.primary_destination(Platform::YouTube).map(|d| d.id);
         let has_youtube_vertical = dests.iter().any(|d| d.platform == Platform::YouTube && Some(d.id) != first_youtube);
-        let theme = cx.theme().clone();
-        let vertical_on = m.config.vertical.enabled;
-        let cards = dests.iter().enumerate().filter_map(|(ix, dest)| {
-            let inputs = self.dests.iter().find(|d| d.id == dest.id)?;
-            let id = dest.id;
-            let custom = dest.platform == Platform::Custom;
-            // Las cuentas se vinculan al destino principal de su plataforma.
-            let linked = first_twitch == Some(id);
-            let linked_youtube = first_youtube == Some(id);
-            // Señal extra de una plataforma (p. ej. YouTube vertical): con nombre propio y se puede borrar.
-            let extra = !custom && Some(id) != m.config.primary_destination(dest.platform).map(|d| d.id);
-            let named = custom || extra;
-            // En YouTube la clave elige el directo programado: se puede cambiar siempre.
-            let key_from_account = linked && twitch_connected;
-            Some(
+        let active = dests.iter().filter(|d| d.enabled).count();
+        let last = dests.len().saturating_sub(1);
+        let rows: Vec<AnyElement> =
+            dests.iter().enumerate().filter_map(|(ix, dest)| self.dest_row(ix, ix == 0, ix == last, dest, cx)).collect();
+        let add_custom = Button::new("add-custom")
+            .outline()
+            .small()
+            .icon(IconName::Plus)
+            .label(tr("Añadir RTMP personalizado", "Add custom RTMP"))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_custom(window, cx)));
+        let add_youtube_vertical = Button::new("add-youtube-vertical")
+            .outline()
+            .small()
+            .icon(IconName::Plus)
+            .label(tr("Añadir YouTube vertical", "Add YouTube vertical"))
+            .tooltip(tr(
+                "Un segundo directo en YouTube, con otra clave, que recibe el lienzo vertical",
+                "A second YouTube stream, with its own key, that gets the vertical canvas",
+            ))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_vertical(Platform::YouTube, window, cx)));
+        let cx: &App = cx;
+        v_flex()
+            .gap_6()
+            .child(
                 v_flex()
                     .gap_2()
-                    .p_3()
-                    .rounded(theme.radius_lg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(palette::panel())
                     .child(
                         h_flex()
-                            .gap_2()
-                            .child(super::platform_logo(dest.platform, theme.muted_foreground))
-                            .child(div().text_sm().font_semibold().child(if extra { dest.name.clone() } else { dest.platform.label().to_string() }))
+                            .child(group_title(tr("Destinos", "Destinations"), cx))
                             .child(div().flex_1())
-                            .when(!dest.is_configured(), |el| {
-                                el.child(div().text_xs().text_color(theme.muted_foreground).child(tr("Sin configurar", "Not set up")))
-                            })
-                            .child(
-                                Switch::new(("settings-dest", ix))
-                                    .small()
-                                    .checked(dest.enabled)
-                                    .disabled(!dest.is_configured())
-                                    .on_change(on(&main, move |m, on: &bool, window, cx| {
-                                        m.set_destination_enabled(id, *on, window, cx)
-                                    })),
-                            )
-                            .when(named, |el| {
-                                el.child(
-                                    Button::new(("settings-dest-del", ix))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Delete)
-                                        .tooltip(tr("Eliminar destino", "Remove destination"))
-                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_dest(id, cx))),
-                                )
-                            }),
+                            .child(footnote(trf!("{active} de {} activos", "{active} of {} on", dests.len()), cx)),
                     )
-                    .when(linked, |el| el.child(super::twitch::settings_block(&twitch, &main, cx)))
-                    .when(dest.platform == Platform::Twitch && !extra, |el| {
-                        el.child(twitch_block(ix, dest, &main, m, cx))
-                    })
-                    .when(linked_youtube && youtube.read(cx).asks_client(), |el| {
-                        let [id, secret] = &self.youtube_client;
-                        el.child(div().debug_selector(|| "youtube-client-id".into()).child(Input::new(id).small()))
-                            .child(Input::new(secret).small().mask_toggle())
-                    })
-                    .when(linked_youtube, |el| el.child(super::youtube::settings_block(&youtube, &main, cx)))
-                    .when(vertical_on, |el| {
-                        let current = dest.canvas;
-                        let weak = main.downgrade();
-                        el.child(
-                            h_flex()
-                                .gap_2()
-                                .child(div().text_xs().text_color(theme.muted_foreground).child(tr("Lienzo", "Canvas")))
-                                .child(
-                                    Button::new(("settings-dest-canvas", ix))
-                                        .outline()
-                                        .xsmall()
-                                        .label(current.label())
-                                        .dropdown_caret(true)
-                                        .dropdown_menu(move |mut menu, _, _| {
-                                            for canvas in Canvas::ALL {
-                                                let weak = weak.clone();
-                                                menu = menu.item(
-                                                    PopupMenuItem::new(canvas.label())
-                                                        .checked(canvas == current)
-                                                        .on_click(move |_, _, cx| {
-                                                            weak.update(cx, |m, cx| {
-                                                                if let Some(d) = m.config.destinations.iter_mut().find(|d| d.id == id) {
-                                                                    d.canvas = canvas;
-                                                                    m.settings_changed(cx);
-                                                                }
-                                                            })
-                                                            .ok();
-                                                        }),
-                                                );
-                                            }
-                                            menu
-                                        }),
-                                ),
-                        )
-                    })
-                    .when(dest.needs_vertical() && !vertical_on, |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(tr(
-                                    "Emite el lienzo vertical: al activar este destino se activa también el lienzo.",
-                                    "Streams the vertical canvas: turning on this destination turns on the canvas too.",
-                                )),
-                        )
-                    })
-                    .when(named, |el| el.child(Input::new(&inputs.name).small()))
-                    .child(Input::new(&inputs.server).small())
-                    .when(!key_from_account, |el| el.child(Input::new(&inputs.key).small().mask_toggle()))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(dest.platform.hint())),
+                    .child(card(rows, cx))
+                    .child(h_flex().gap_2().pt_1().child(add_custom).when(!has_youtube_vertical, |el| el.child(add_youtube_vertical))),
             )
-        });
-        v_flex()
-            .gap_3()
-            .children(cards)
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("add-custom")
-                            .outline()
-                            .small()
-                            .icon(IconName::Plus)
-                            .label(tr("Añadir RTMP personalizado", "Add custom RTMP"))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_custom(window, cx))),
-                    )
-                    .when(!has_youtube_vertical, |el| {
-                        el.child(
-                            Button::new("add-youtube-vertical")
-                                .outline()
-                                .small()
-                                .icon(IconName::Plus)
-                                .label(tr("Añadir YouTube vertical", "Add YouTube vertical"))
-                                .tooltip(tr(
-                                    "Un segundo directo en YouTube, con otra clave, que recibe el lienzo vertical",
-                                    "A second YouTube stream, with its own key, that gets the vertical canvas",
-                                ))
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.add_vertical(Platform::YouTube, window, cx)
-                                })),
-                        )
-                    }),
-            )
-            .child(field(
-                tr("Reconexión automática", "Auto reconnect"),
-                Some(tr(
-                    "Si un destino se cae, se reintenta sin detener los demás.",
-                    "If a destination drops, it retries without stopping the others.",
-                )),
-                Switch::new("auto-reconnect").checked(auto_reconnect).on_change(on(&main, |m, on: &bool, _, cx| {
-                    m.config.output.auto_reconnect = *on;
-                    m.settings_changed(cx);
-                })),
-                cx,
-            ))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(if cfg!(windows) {
+                group(
+                    tr("General", "General"),
+                    [row(
+                        tr("Reconexión automática", "Auto reconnect"),
+                        Some(tr(
+                            "Si un destino se cae, se reintenta sin detener los demás.",
+                            "If a destination drops, it retries without stopping the others.",
+                        )),
+                        Switch::new("auto-reconnect").checked(auto_reconnect).on_change(on(&main, |m, on: &bool, _, cx| {
+                            m.config.output.auto_reconnect = *on;
+                            m.settings_changed(cx);
+                        })),
+                        cx,
+                    )],
+                    cx,
+                )
+                .child(footnote(
+                    if cfg!(windows) {
                         tr(
                             "Las claves se guardan sólo en este equipo, dentro de tu perfil de usuario.",
                             "Keys are stored only on this PC, inside your user profile.",
@@ -739,8 +807,193 @@ impl SettingsView {
                             "Las claves se guardan sólo en este Mac (archivo con permisos 600).",
                             "Keys are stored only on this Mac (file with 600 permissions).",
                         )
+                    },
+                    cx,
+                )),
+            )
+    }
+
+    /// Fila de un destino: logo, nombre, lienzo, estado e interruptor. Al pulsarla
+    /// se despliegan su cuenta, su servidor, su clave y sus opciones.
+    fn dest_row(&self, ix: usize, first: bool, last: bool, dest: &Destination, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let inputs = self.dests.iter().find(|d| d.id == dest.id)?;
+        let id = dest.id;
+        let expanded = self.expanded == Some(id);
+        let configured = dest.is_configured();
+        let toggle = cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_dest(id, cx));
+        let switch_changed = cx.listener(move |this, on: &bool, window, cx| {
+            if configured {
+                this.main.update(cx, |m, cx| m.set_destination_enabled(id, *on, window, cx));
+            } else {
+                // Sin clave no se puede activar: se despliega para ponérsela.
+                this.expanded = Some(id);
+                cx.notify();
+            }
+        });
+        let remove = cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_dest(id, cx));
+        let cx: &App = cx;
+        let main = self.main.clone();
+        let m = main.read(cx);
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let custom = dest.platform == Platform::Custom;
+        // Las cuentas se vinculan al destino principal de su plataforma.
+        let primary = m.config.primary_destination(dest.platform).map(|d| d.id) == Some(id);
+        let linked = primary && dest.platform == Platform::Twitch;
+        let linked_youtube = primary && dest.platform == Platform::YouTube;
+        // Señal extra de una plataforma (p. ej. YouTube vertical): con nombre propio y se puede borrar.
+        let extra = !custom && !primary;
+        let named = custom || extra;
+        let twitch_options = dest.platform == Platform::Twitch && !extra;
+        // En YouTube la clave elige el directo programado: se puede cambiar siempre.
+        let key_from_account = linked && m.config.twitch.is_some();
+        let vertical_on = m.config.vertical.enabled;
+        let twitch = m.twitch.clone();
+        let youtube = m.youtube.clone();
+        let account = if linked {
+            twitch.read(cx).user.as_ref().map(|u| u.display_name.clone())
+        } else if linked_youtube {
+            youtube.read(cx).channel.as_ref().map(|c| c.title.clone())
+        } else {
+            None
+        };
+        let title = if named { dest.name.clone() } else { dest.platform.label().to_string() };
+        let (status, status_color) = dest_status(dest, cx);
+        // Las esquinas de la tarjeta (radio menos su borde) recortan el fondo al pasar el ratón.
+        let radius = theme.radius_lg - px(1.);
+        let header = h_flex()
+            .id(("settings-dest", ix))
+            .debug_selector(move || format!("settings-dest-{ix}"))
+            .h(px(56.))
+            .px_4()
+            .gap_3()
+            .cursor_pointer()
+            .hover(|s| s.bg(palette::row_hover()))
+            .when(first, |el| el.rounded_tl(radius).rounded_tr(radius))
+            .when(last && !expanded, |el| el.rounded_bl(radius).rounded_br(radius))
+            .on_click(toggle)
+            .child(super::platform_logo_sized(dest.platform, 20., muted))
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().min_w_0().text_sm().font_medium().truncate().child(title))
+                            .child(canvas_chip(dest.canvas, cx)),
+                    )
+                    .when_some(account, |el, name| {
+                        el.child(div().text_xs().text_color(muted).truncate().child(trf!("Conectado como {name}", "Connected as {name}")))
                     }),
             )
+            .child(div().flex_1())
+            .when(twitch_options && dest.bandwidth_test, |el| el.child(tag(tr("Modo prueba", "Test mode"), palette::warn())))
+            .when(twitch_options && dest.enhanced, |el| el.child(tag("Enhanced", palette::accent())))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_1p5()
+                    .child(div().size(px(6.)).rounded_full().bg(status_color))
+                    .child(div().text_xs().text_color(status_color).child(status)),
+            )
+            // El interruptor no despliega la fila.
+            .child(
+                div()
+                    .debug_selector(move || format!("settings-dest-on-{ix}"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(Switch::new(("settings-dest-on", ix)).small().checked(dest.enabled).on_change(switch_changed)),
+            )
+            .child(lucide(if expanded { "chevron-down" } else { "chevron-right" }).size(px(16.)).text_color(muted));
+        let details = expanded.then(|| {
+            v_flex()
+                .gap_3()
+                // Alineado con el nombre: margen, logo y hueco de la fila.
+                .pl(px(48.))
+                .pr_4()
+                .pt_1()
+                .pb_4()
+                .when(linked, |el| el.child(super::twitch::settings_block(&twitch, &main, cx)))
+                .when(linked_youtube && youtube.read(cx).asks_client(), |el| {
+                    let [client_id, secret] = &self.youtube_client;
+                    el.child(labeled(
+                        tr("Cliente OAuth de YouTube", "YouTube OAuth client"),
+                        v_flex()
+                            .gap_2()
+                            .child(div().debug_selector(|| "youtube-client-id".into()).child(Input::new(client_id).small()))
+                            .child(Input::new(secret).small().mask_toggle()),
+                        cx,
+                    ))
+                })
+                .when(linked_youtube, |el| el.child(super::youtube::settings_block(&youtube, &main, cx)))
+                .when(named, |el| el.child(labeled(tr("Nombre", "Name"), Input::new(&inputs.name).small(), cx)))
+                .child(labeled(tr("Servidor", "Server"), Input::new(&inputs.server).small(), cx))
+                .when(!key_from_account, |el| {
+                    el.child(labeled(tr("Clave de emisión", "Stream key"), Input::new(&inputs.key).small().mask_toggle(), cx))
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(lucide("info").size(px(12.)).flex_none().text_color(muted))
+                                .child(dest.platform.hint()),
+                        )
+                })
+                .when(vertical_on, |el| {
+                    let current = dest.canvas;
+                    let weak = main.downgrade();
+                    el.child(labeled(
+                        tr("Lienzo", "Canvas"),
+                        h_flex().child(
+                            Button::new(("settings-dest-canvas", ix))
+                                .outline()
+                                .small()
+                                .label(current.label())
+                                .dropdown_caret(true)
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    for canvas in Canvas::ALL {
+                                        let weak = weak.clone();
+                                        menu = menu.item(PopupMenuItem::new(canvas.label()).checked(canvas == current).on_click(
+                                            move |_, _, cx| {
+                                                weak.update(cx, |m, cx| {
+                                                    if let Some(d) = m.config.destinations.iter_mut().find(|d| d.id == id) {
+                                                        d.canvas = canvas;
+                                                        m.settings_changed(cx);
+                                                    }
+                                                })
+                                                .ok();
+                                            },
+                                        ));
+                                    }
+                                    menu
+                                }),
+                        ),
+                        cx,
+                    ))
+                })
+                .when(dest.needs_vertical() && !vertical_on, |el| {
+                    el.child(div().text_xs().text_color(muted).child(tr(
+                        "Emite el lienzo vertical: al activar este destino se activa también el lienzo.",
+                        "Streams the vertical canvas: turning on this destination turns on the canvas too.",
+                    )))
+                })
+                .when(twitch_options, |el| {
+                    el.child(div().pt_3().border_t_1().border_color(theme.border).child(twitch_block(ix, dest, &main, m, cx)))
+                })
+                .when(named, |el| {
+                    el.child(
+                        h_flex().justify_end().child(
+                            Button::new(("settings-dest-del", ix))
+                                .ghost()
+                                .small()
+                                .icon(IconName::Delete)
+                                .label(tr("Eliminar destino", "Remove destination"))
+                                .on_click(remove),
+                        ),
+                    )
+                })
+        });
+        Some(v_flex().debug_selector(move || format!("settings-dest-block-{ix}")).child(header).children(details).into_any_element())
     }
 
     fn output_tab(&self, cx: &mut Context<Self>) -> Div {
@@ -750,6 +1003,7 @@ impl SettingsView {
         let live = m.is_live();
         let cx: &App = cx;
         v_flex()
+            .gap_6()
             .when(live, |el| {
                 el.child(notice(
                     tr(
@@ -759,108 +1013,122 @@ impl SettingsView {
                     cx,
                 ))
             })
-            .child(field(
-                tr("Codificador de vídeo", "Video encoder"),
-                Some(tr(
-                    "Hardware = mínimo uso de CPU. HEVC sólo en plataformas con Enhanced RTMP (YouTube).",
-                    "Hardware = minimal CPU use. HEVC only on platforms with Enhanced RTMP (YouTube).",
-                )),
-                choice(
-                    "encoder",
-                    main,
-                    EncoderKind::ALL.iter().map(|e| (e.label().to_string(), *e)).collect(),
-                    out.encoder,
-                    false,
-                    |m, v, cx| {
-                        m.config.output.encoder = v;
+            .child(group(
+                tr("Vídeo", "Video"),
+                [
+                    row(
+                        tr("Codificador", "Encoder"),
+                        Some(tr(
+                            "Hardware = mínimo uso de CPU. HEVC sólo en plataformas con Enhanced RTMP (YouTube).",
+                            "Hardware = minimal CPU use. HEVC only on platforms with Enhanced RTMP (YouTube).",
+                        )),
+                        choice(
+                            "encoder",
+                            main,
+                            EncoderKind::ALL.iter().map(|e| (e.label().to_string(), *e)).collect(),
+                            out.encoder,
+                            false,
+                            |m, v, cx| {
+                                m.config.output.encoder = v;
+                                m.settings_changed(cx);
+                            },
+                        ),
+                        cx,
+                    ),
+                    row(
+                        tr("Control de bitrate", "Rate control"),
+                        Some(tr("CBR es lo que piden las plataformas de directo.", "CBR is what streaming platforms ask for.")),
+                        choice(
+                            "rate-control",
+                            main,
+                            RateControl::ALL.iter().map(|e| (e.label().to_string(), *e)).collect(),
+                            out.rate_control,
+                            false,
+                            |m, v, cx| {
+                                m.config.output.rate_control = v;
+                                m.settings_changed(cx);
+                            },
+                        ),
+                        cx,
+                    ),
+                    row(
+                        tr("Bitrate (kbps)", "Bitrate (kbps)"),
+                        Some("1080p30: 4500–6000 · 1080p60: 6000–9000 · 720p30: 2500–4000"),
+                        Input::new(&self.bitrate).small().w(px(120.)),
+                        cx,
+                    ),
+                    row(
+                        tr("Perfil H.264", "H.264 profile"),
+                        out.encoder.is_hevc().then_some(tr("Sólo se aplica con H.264.", "Only applies to H.264.")),
+                        choice(
+                            "profile",
+                            main,
+                            H264Profile::ALL.iter().map(|e| (e.label().to_string(), *e)).collect(),
+                            out.profile,
+                            out.encoder.is_hevc(),
+                            |m, v, cx| {
+                                m.config.output.profile = v;
+                                m.settings_changed(cx);
+                            },
+                        ),
+                        cx,
+                    ),
+                    row(
+                        tr("Intervalo de keyframes", "Keyframe interval"),
+                        Some(tr(
+                            "2 s es el valor recomendado por Twitch, YouTube y Kick.",
+                            "2 s is the value Twitch, YouTube and Kick recommend.",
+                        )),
+                        choice(
+                            "keyframe",
+                            main,
+                            (1..=4u32).map(|s| (format!("{s} s"), s)).collect(),
+                            out.keyframe_interval_sec,
+                            false,
+                            |m, v, cx| {
+                                m.config.output.keyframe_interval_sec = v;
+                                m.settings_changed(cx);
+                            },
+                        ),
+                        cx,
+                    ),
+                ],
+                cx,
+            ))
+            .child(group(
+                tr("Red", "Network"),
+                [row(
+                    tr("Bitrate dinámico", "Dynamic bitrate"),
+                    Some(tr(
+                        "Si un destino se satura, baja el bitrate de vídeo de su lienzo hasta que la red se recupera (y luego lo sube poco a poco).",
+                        "If a destination gets congested, lowers its canvas's video bitrate until the network recovers (then raises it gradually).",
+                    )),
+                    Switch::new("dynamic-bitrate").checked(out.dynamic_bitrate).on_change(on(main, |m, on: &bool, _, cx| {
+                        m.config.output.dynamic_bitrate = *on;
                         m.settings_changed(cx);
-                    },
-                ),
+                    })),
+                    cx,
+                )],
                 cx,
             ))
-            .child(field(
-                tr("Control de bitrate", "Rate control"),
-                Some(tr("CBR es lo que piden las plataformas de directo.", "CBR is what streaming platforms ask for.")),
-                choice(
-                    "rate-control",
-                    main,
-                    RateControl::ALL.iter().map(|e| (e.label().to_string(), *e)).collect(),
-                    out.rate_control,
-                    false,
-                    |m, v, cx| {
-                        m.config.output.rate_control = v;
-                        m.settings_changed(cx);
-                    },
-                ),
-                cx,
-            ))
-            .child(field(
-                tr("Bitrate de vídeo (kbps)", "Video bitrate (kbps)"),
-                Some("1080p30: 4500–6000 · 1080p60: 6000–9000 · 720p30: 2500–4000"),
-                Input::new(&self.bitrate).small().w(px(140.)),
-                cx,
-            ))
-            .child(field(
-                tr("Perfil H.264", "H.264 profile"),
-                None,
-                choice(
-                    "profile",
-                    main,
-                    H264Profile::ALL.iter().map(|e| (e.label().to_string(), *e)).collect(),
-                    out.profile,
-                    out.encoder.is_hevc(),
-                    |m, v, cx| {
-                        m.config.output.profile = v;
-                        m.settings_changed(cx);
-                    },
-                ),
-                cx,
-            ))
-            .child(field(
-                tr("Intervalo de keyframes", "Keyframe interval"),
-                Some(tr(
-                    "2 s es el valor recomendado por Twitch, YouTube y Kick.",
-                    "2 s is the value Twitch, YouTube and Kick recommend.",
-                )),
-                choice(
-                    "keyframe",
-                    main,
-                    (1..=4u32).map(|s| (format!("{s} s"), s)).collect(),
-                    out.keyframe_interval_sec,
-                    false,
-                    |m, v, cx| {
-                        m.config.output.keyframe_interval_sec = v;
-                        m.settings_changed(cx);
-                    },
-                ),
-                cx,
-            ))
-            .child(field(
-                tr("Bitrate dinámico", "Dynamic bitrate"),
-                Some(tr(
-                    "Si un destino se satura, baja el bitrate de vídeo de su lienzo hasta que la red se recupera (y luego lo sube poco a poco).",
-                    "If a destination gets congested, lowers its canvas's video bitrate until the network recovers (then raises it gradually).",
-                )),
-                Switch::new("dynamic-bitrate").checked(out.dynamic_bitrate).on_change(on(main, |m, on: &bool, _, cx| {
-                    m.config.output.dynamic_bitrate = *on;
-                    m.settings_changed(cx);
-                })),
-                cx,
-            ))
-            .child(field(
-                tr("Bitrate de audio (AAC)", "Audio bitrate (AAC)"),
-                None,
-                choice(
-                    "audio-bitrate",
-                    main,
-                    AUDIO_BITRATES.iter().map(|b| (format!("{b} kbps"), *b)).collect(),
-                    out.audio_bitrate_kbps,
-                    false,
-                    |m, v, cx| {
-                        m.config.output.audio_bitrate_kbps = v;
-                        m.settings_changed(cx);
-                    },
-                ),
+            .child(group(
+                "Audio",
+                [row(
+                    tr("Bitrate de audio (AAC)", "Audio bitrate (AAC)"),
+                    None,
+                    choice(
+                        "audio-bitrate",
+                        main,
+                        AUDIO_BITRATES.iter().map(|b| (format!("{b} kbps"), *b)).collect(),
+                        out.audio_bitrate_kbps,
+                        false,
+                        |m, v, cx| {
+                            m.config.output.audio_bitrate_kbps = v;
+                            m.settings_changed(cx);
+                        },
+                    ),
+                    cx,
+                )],
                 cx,
             ))
     }
@@ -882,7 +1150,41 @@ impl SettingsView {
         if !resolutions.iter().any(|(_, r)| *r == (video.width, video.height)) {
             resolutions.push((format!("{}×{}", video.width, video.height), (video.width, video.height)));
         }
+        let mut vertical_rows = vec![row(
+            tr("Emitir también en vertical", "Also stream vertically"),
+            Some(tr(
+                "Un segundo lienzo, con sus propias posiciones, que se codifica aparte para TikTok, Instagram o Shorts mientras emites en horizontal. Elige qué destinos lo reciben en Emisión.",
+                "A second canvas, with its own layout, encoded separately for TikTok, Instagram or Shorts while you stream in landscape. Choose which destinations get it in Stream.",
+            )),
+            Switch::new("vertical-enabled")
+                .checked(vertical.enabled)
+                .disabled(live)
+                .on_change(on(main, |m, on: &bool, _, cx| m.set_vertical_enabled(*on, cx))),
+            cx,
+        )];
+        if vertical.enabled {
+            vertical_rows.push(row(
+                tr("Resolución", "Resolution"),
+                None,
+                choice("vertical-resolution", main, vertical_resolutions, (vertical.width, vertical.height), live, |m, (w, h), cx| {
+                    m.config.vertical.width = w;
+                    m.config.vertical.height = h;
+                    m.vertical_changed(cx);
+                }),
+                cx,
+            ));
+            vertical_rows.push(row(
+                tr("Bitrate (kbps)", "Bitrate (kbps)"),
+                Some(tr(
+                    "Se suma al del lienzo principal: asegúrate de que tu subida aguanta los dos.",
+                    "Adds to the main canvas bitrate: make sure your upload can handle both.",
+                )),
+                Input::new(&self.vertical_bitrate).small().w(px(120.)),
+                cx,
+            ));
+        }
         v_flex()
+            .gap_6()
             .when(live, |el| {
                 el.child(notice(
                     tr(
@@ -892,85 +1194,56 @@ impl SettingsView {
                     cx,
                 ))
             })
-            .child(field(
-                tr("Resolución del lienzo", "Canvas resolution"),
-                Some(tr(
-                    "Es también la resolución de salida. Para TikTok o Instagram a la vez, activa el lienzo vertical.",
-                    "It's also the output resolution. For TikTok or Instagram at the same time, turn on the vertical canvas.",
-                )),
-                choice("resolution", main, resolutions, (video.width, video.height), live, |m, (w, h), cx| {
-                    m.config.video.width = w;
-                    m.config.video.height = h;
-                    m.video_changed(cx);
-                }),
-                cx,
-            ))
-            .child(field(
-                tr("Fotogramas por segundo", "Frames per second"),
-                None,
-                choice(
-                    "fps",
-                    main,
-                    FRAME_RATES.iter().map(|f| (format!("{f} fps"), *f)).collect(),
-                    video.fps,
-                    live,
-                    |m, v, cx| {
-                        m.config.video.fps = v;
-                        m.video_changed(cx);
-                    },
-                ),
-                cx,
-            ))
-            .child(field(
-                tr("Lienzo vertical", "Vertical canvas"),
-                Some(tr(
-                    "Un segundo lienzo, con sus propias posiciones, que se codifica aparte para TikTok, Instagram o Shorts mientras emites en horizontal. Elige qué destinos lo reciben en Emisión.",
-                    "A second canvas, with its own layout, encoded separately for TikTok, Instagram or Shorts while you stream in landscape. Choose which destinations get it in Stream.",
-                )),
-                Switch::new("vertical-enabled")
-                    .checked(vertical.enabled)
-                    .disabled(live)
-                    .on_change(on(main, |m, on: &bool, _, cx| m.set_vertical_enabled(*on, cx))),
-                cx,
-            ))
-            .when(vertical.enabled, |el| {
-                el.child(field(
-                    tr("Resolución vertical", "Vertical resolution"),
-                    None,
-                    choice(
-                        "vertical-resolution",
-                        main,
-                        vertical_resolutions,
-                        (vertical.width, vertical.height),
-                        live,
-                        |m, (w, h), cx| {
-                            m.config.vertical.width = w;
-                            m.config.vertical.height = h;
-                            m.vertical_changed(cx);
-                        },
+            .child(group(
+                tr("Lienzo principal", "Main canvas"),
+                [
+                    row(
+                        tr("Resolución", "Resolution"),
+                        Some(tr(
+                            "Es también la resolución de salida. Para TikTok o Instagram a la vez, activa el lienzo vertical.",
+                            "It's also the output resolution. For TikTok or Instagram at the same time, turn on the vertical canvas.",
+                        )),
+                        choice("resolution", main, resolutions, (video.width, video.height), live, |m, (w, h), cx| {
+                            m.config.video.width = w;
+                            m.config.video.height = h;
+                            m.video_changed(cx);
+                        }),
+                        cx,
                     ),
-                    cx,
-                ))
-                .child(field(
-                    tr("Bitrate vertical (kbps)", "Vertical bitrate (kbps)"),
+                    row(
+                        tr("Fotogramas por segundo", "Frames per second"),
+                        None,
+                        choice(
+                            "fps",
+                            main,
+                            FRAME_RATES.iter().map(|f| (format!("{f} fps"), *f)).collect(),
+                            video.fps,
+                            live,
+                            |m, v, cx| {
+                                m.config.video.fps = v;
+                                m.video_changed(cx);
+                            },
+                        ),
+                        cx,
+                    ),
+                ],
+                cx,
+            ))
+            .child(group(tr("Lienzo vertical", "Vertical canvas"), vertical_rows, cx))
+            .child(group(
+                tr("Vista previa", "Preview"),
+                [row(
+                    tr("Modo ahorro", "Eco mode"),
                     Some(tr(
-                        "Se suma al del lienzo principal: asegúrate de que tu subida aguanta los dos.",
-                        "Adds to the main canvas bitrate: make sure your upload can handle both.",
+                        "Limita el preview a 30 fps mientras no emites ni grabas.",
+                        "Limits the preview to 30 fps while you're not streaming or recording.",
                     )),
-                    Input::new(&self.vertical_bitrate).small().w(px(140.)),
+                    Switch::new("eco").checked(video.eco_preview).on_change(on(main, |m, on: &bool, _, cx| {
+                        m.config.video.eco_preview = *on;
+                        m.video_changed(cx);
+                    })),
                     cx,
-                ))
-            })
-            .child(field(
-                tr("Preview en modo ahorro", "Eco preview"),
-                Some(tr(
-                    "Limita el preview a 30 fps mientras no emites ni grabas.",
-                    "Limits the preview to 30 fps while you're not streaming or recording.",
-                )),
-                Switch::new("eco").checked(video.eco_preview).on_change(on(main, |m, on: &bool, _, cx| {
-                    m.config.video.eco_preview = *on;
-                    m.video_changed(cx);
-                })),
+                )],
                 cx,
             ))
     }
@@ -982,57 +1255,68 @@ impl SettingsView {
         let mics = mic_choices(&m.mics, m.default_mic.as_ref(), &audio.mic_device);
         let cx: &App = cx;
         v_flex()
-            .child(field(
+            .gap_6()
+            .child(group(
                 tr("Micrófono", "Microphone"),
-                None,
-                Switch::new("mic-enabled").checked(audio.mic_enabled).on_change(on(main, |m, on: &bool, _, cx| {
-                    m.config.audio.mic_enabled = *on;
-                    m.audio_changed(cx);
-                })),
+                [
+                    row(
+                        tr("Usar el micrófono", "Use the microphone"),
+                        None,
+                        Switch::new("mic-enabled").checked(audio.mic_enabled).on_change(on(main, |m, on: &bool, _, cx| {
+                            m.config.audio.mic_enabled = *on;
+                            m.audio_changed(cx);
+                        })),
+                        cx,
+                    ),
+                    row(
+                        tr("Dispositivo de entrada", "Input device"),
+                        None,
+                        choice("mic-device", main, mics, audio.mic_device.clone(), !audio.mic_enabled, |m, v, cx| {
+                            m.config.audio.mic_device = v;
+                            m.audio_changed(cx);
+                        }),
+                        cx,
+                    ),
+                    row(
+                        tr("Procesado de voz", "Voice processing"),
+                        Some(tr(
+                            "Filtro de graves (80 Hz) y compresor en el micrófono: evitan los golpes de aire y que la voz \
+                             sature al acercarte o subir el tono. La salida siempre pasa por un limitador a −1 dBFS.",
+                            "Low-cut filter (80 Hz) and compressor on the mic: they prevent plosives and stop your voice \
+                             clipping when you get closer or louder. The output always goes through a −1 dBFS limiter.",
+                        )),
+                        Switch::new("voice-processing").checked(audio.voice_processing).disabled(!audio.mic_enabled).on_change(
+                            on(main, |m, on: &bool, _, cx| {
+                                m.config.audio.voice_processing = *on;
+                                m.audio_changed(cx);
+                            }),
+                        ),
+                        cx,
+                    ),
+                ],
                 cx,
             ))
-            .child(field(
-                tr("Dispositivo de entrada", "Input device"),
-                None,
-                choice("mic-device", main, mics, audio.mic_device.clone(), !audio.mic_enabled, |m, v, cx| {
-                    m.config.audio.mic_device = v;
-                    m.audio_changed(cx);
-                }),
-                cx,
-            ))
-            .child(field(
-                tr("Procesado de voz", "Voice processing"),
-                Some(tr(
-                    "Filtro de graves (80 Hz) y compresor en el micrófono: evitan los golpes de aire y que la voz \
-                     sature al acercarte o subir el tono. La salida siempre pasa por un limitador a −1 dBFS.",
-                    "Low-cut filter (80 Hz) and compressor on the mic: they prevent plosives and stop your voice \
-                     clipping when you get closer or louder. The output always goes through a −1 dBFS limiter.",
-                )),
-                Switch::new("voice-processing").checked(audio.voice_processing).disabled(!audio.mic_enabled).on_change(
-                    on(main, |m, on: &bool, _, cx| {
-                        m.config.audio.voice_processing = *on;
-                        m.audio_changed(cx);
+            .child(group(
+                if cfg!(windows) { tr("Sonido del equipo", "PC sound") } else { tr("Sonido del Mac", "Mac sound") },
+                [row(
+                    tr("Audio del sistema", "System audio"),
+                    Some(if cfg!(windows) {
+                        tr(
+                            "Captura lo que suena en el equipo. El audio de Midulive se excluye.",
+                            "Captures what plays on this PC. Midulive's own audio is left out.",
+                        )
+                    } else {
+                        tr(
+                            "Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de Midulive se excluye.",
+                            "Captures what plays on the Mac (needs the screen recording permission). Midulive's own audio is left out.",
+                        )
                     }),
-                ),
-                cx,
-            ))
-            .child(field(
-                tr("Audio del sistema", "System audio"),
-                Some(if cfg!(windows) {
-                    tr(
-                        "Captura lo que suena en el equipo. El audio de Midulive se excluye.",
-                        "Captures what plays on this PC. Midulive's own audio is left out.",
-                    )
-                } else {
-                    tr(
-                        "Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de Midulive se excluye.",
-                        "Captures what plays on the Mac (needs the screen recording permission). Midulive's own audio is left out.",
-                    )
-                }),
-                Switch::new("system-enabled").checked(audio.system_enabled).on_change(on(main, |m, on: &bool, _, cx| {
-                    m.config.audio.system_enabled = *on;
-                    m.audio_changed(cx);
-                })),
+                    Switch::new("system-enabled").checked(audio.system_enabled).on_change(on(main, |m, on: &bool, _, cx| {
+                        m.config.audio.system_enabled = *on;
+                        m.audio_changed(cx);
+                    })),
+                    cx,
+                )],
                 cx,
             ))
     }
@@ -1094,6 +1378,7 @@ impl SettingsView {
             .into(),
         };
         v_flex()
+            .gap_6()
             .when(recording, |el| {
                 el.child(notice(
                     tr(
@@ -1103,56 +1388,62 @@ impl SettingsView {
                     app,
                 ))
             })
-            .child(field(
-                tr("Carpeta de grabaciones", "Recordings folder"),
-                None,
-                h_flex().gap_2().child(Input::new(&self.record_dir).small()).child(browse).child(reveal),
-                app,
-            ))
-            .child(field(
-                tr("Calidad", "Quality"),
-                Some(tr(
-                    "Alta calidad graba con mayor nitidez y color fiel sin depender del bitrate de emisión.",
-                    "High quality records sharper, with accurate color, regardless of the stream bitrate.",
-                )),
-                choice(
-                    "record-quality",
-                    &main,
-                    RecordQuality::ALL.iter().map(|q| (q.label().to_string(), *q)).collect(),
-                    quality,
-                    false,
-                    |m, v, cx| {
-                        m.config.output.record_quality = v;
-                        m.settings_changed(cx);
-                    },
-                ),
-                app,
-            ))
-            .child(field(
-                tr("Códec de grabación", "Recording codec"),
-                Some(tr(
-                    "HEVC da mejor nitidez en texto y archivos más ligeros. H.264 ofrece la máxima compatibilidad.",
-                    "HEVC gives sharper text and smaller files. H.264 offers the widest compatibility.",
-                )),
-                choice(
-                    "record-codec",
-                    &main,
-                    RecordCodec::ALL.iter().map(|c| (c.label().to_string(), *c)).collect(),
-                    codec,
-                    quality == RecordQuality::SameAsStream,
-                    |m, v, cx| {
-                        m.config.output.record_codec = v;
-                        m.settings_changed(cx);
-                    },
-                ),
+            .child(group(
+                tr("Archivos", "Files"),
+                [row_stacked(
+                    tr("Carpeta de grabaciones", "Recordings folder"),
+                    None,
+                    h_flex().gap_2().child(div().flex_1().min_w_0().child(Input::new(&self.record_dir).small())).child(browse).child(reveal),
+                    app,
+                )],
                 app,
             ))
             .child(
-                div()
-                    .pt_2()
-                    .text_xs()
-                    .text_color(app.theme().muted_foreground)
-                    .child(summary),
+                group(
+                    tr("Calidad", "Quality"),
+                    [
+                        row(
+                            tr("Calidad", "Quality"),
+                            Some(tr(
+                                "Alta calidad graba con mayor nitidez y color fiel sin depender del bitrate de emisión.",
+                                "High quality records sharper, with accurate color, regardless of the stream bitrate.",
+                            )),
+                            choice(
+                                "record-quality",
+                                &main,
+                                RecordQuality::ALL.iter().map(|q| (q.label().to_string(), *q)).collect(),
+                                quality,
+                                false,
+                                |m, v, cx| {
+                                    m.config.output.record_quality = v;
+                                    m.settings_changed(cx);
+                                },
+                            ),
+                            app,
+                        ),
+                        row(
+                            tr("Códec", "Codec"),
+                            Some(tr(
+                                "HEVC da mejor nitidez en texto y archivos más ligeros. H.264 ofrece la máxima compatibilidad.",
+                                "HEVC gives sharper text and smaller files. H.264 offers the widest compatibility.",
+                            )),
+                            choice(
+                                "record-codec",
+                                &main,
+                                RecordCodec::ALL.iter().map(|c| (c.label().to_string(), *c)).collect(),
+                                codec,
+                                quality == RecordQuality::SameAsStream,
+                                |m, v, cx| {
+                                    m.config.output.record_codec = v;
+                                    m.settings_changed(cx);
+                                },
+                            ),
+                            app,
+                        ),
+                    ],
+                    app,
+                )
+                .child(footnote(summary, app)),
             )
     }
 
@@ -1164,79 +1455,44 @@ impl SettingsView {
         let scenes: Vec<(u64, String)> = m.config.scenes.iter().map(|s| (s.id, s.name.clone())).collect();
         let cx: &App = cx;
         let theme = cx.theme();
-        let rows = bindings.iter().map(|binding| {
-            let button = binding.button;
-            let mut options: Vec<(String, (i64, MouseAction))> =
-                mouse_actions(&scenes).into_iter().map(|(label, action)| (label, (button, action))).collect();
-            if !options.iter().any(|(_, (_, a))| *a == binding.action) {
-                options.push((tr("Escena borrada (no hace nada)", "Deleted scene (does nothing)").into(), (button, binding.action)));
-            }
-            h_flex()
-                .gap_4()
-                .py_1p5()
-                .child(div().w(px(210.)).flex_none().text_sm().child(mouse_button_name(button)))
-                .child(
+        let mut rows: Vec<AnyElement> = bindings
+            .iter()
+            .map(|binding| {
+                let button = binding.button;
+                let mut options: Vec<(String, (i64, MouseAction))> =
+                    mouse_actions(&scenes).into_iter().map(|(label, action)| (label, (button, action))).collect();
+                if !options.iter().any(|(_, (_, a))| *a == binding.action) {
+                    options.push((tr("Escena borrada (no hace nada)", "Deleted scene (does nothing)").into(), (button, binding.action)));
+                }
+                row(
+                    mouse_button_name(button),
+                    None,
                     h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_2()
+                        .gap_1()
                         .child(choice(("mouse-action", button as usize), main, options, (button, binding.action), false, |m, (b, a), cx| {
                             m.set_mouse_action(b, a, cx)
                         }))
                         .child(
                             Button::new(("mouse-remove", button as usize))
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Delete)
                                 .tooltip(tr("Quitar este botón", "Remove this button"))
                                 .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.remove_mouse_button(button, cx))),
                         ),
-                )
-        });
-        let missing_permission = (learning || !bindings.is_empty()) && !::platform::input::has_permission();
-        let language = m.config.ui.language;
-        let languages = crate::i18n::Language::ALL.iter().map(|l| (l.label().to_string(), *l)).collect();
-        v_flex()
-            .child(
-                h_flex()
-                    .gap_4()
-                    .pb_3()
-                    .mb_3()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(div().w(px(210.)).flex_none().text_sm().child(tr("Idioma", "Language")))
-                    .child(choice("language", main, languages, language, false, |m, l, cx| m.set_language(l, cx))),
-            )
-            .child(div().pb_1().text_sm().font_semibold().child(tr("Botones del ratón", "Mouse buttons")))
-            .child(
-                div().pb_2().text_xs().text_color(theme.muted_foreground).child(tr(
-                    "Los botones extra del ratón (la rueda y los laterales; nunca el izquierdo ni el derecho) funcionan aunque estés en otra app, y allí dejan de hacer lo que hacían: por ejemplo, atrás y adelante en el navegador.",
-                    "Extra mouse buttons (the wheel and side buttons; never left or right) work even while you're in another app, and stop doing what they did there: back and forward in the browser, for example.",
-                )),
-            )
-            .when(missing_permission, |el| {
-                el.child(notice(
-                    tr(
-                        "Falta el permiso de Accesibilidad: actívalo para Midulive en Ajustes del Sistema → Privacidad y seguridad → Accesibilidad.",
-                        "Accessibility permission missing: turn it on for Midulive in System Settings → Privacy & Security → Accessibility.",
-                    ),
                     cx,
-                ))
-            })
-            .when(bindings.is_empty() && !learning, |el| {
-                el.child(
-                    div()
-                        .py_1p5()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(tr("Todavía no hay botones asignados.", "No buttons assigned yet.")),
                 )
             })
-            .children(rows)
-            .child(h_flex().pt_2().gap_3().map(|el| {
-                if learning {
-                    el.child(
+            .collect();
+        if learning {
+            rows.push(
+                h_flex()
+                    .gap_3()
+                    .px_4()
+                    .py_3()
+                    .child(
                         div()
+                            .flex_1()
                             .text_sm()
                             .text_color(theme.primary)
                             .child(tr("Pulsa el botón del ratón que quieras asignar…", "Press the mouse button you want to assign…")),
@@ -1248,17 +1504,101 @@ impl SettingsView {
                             .label(tr("Cancelar", "Cancel"))
                             .on_click(on(main, |m, _: &ClickEvent, _, cx| m.learn_mouse_button(false, cx))),
                     )
-                } else {
-                    el.child(
-                        Button::new("mouse-learn")
-                            .outline()
-                            .small()
-                            .icon(IconName::Plus)
-                            .label(tr("Asignar botón", "Assign button"))
-                            .on_click(on(main, |m, _: &ClickEvent, _, cx| m.learn_mouse_button(true, cx))),
-                    )
-                }
-            }))
+                    .into_any_element(),
+            );
+        } else if rows.is_empty() {
+            rows.push(
+                div()
+                    .px_4()
+                    .py_3()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(tr("Todavía no hay botones asignados.", "No buttons assigned yet."))
+                    .into_any_element(),
+            );
+        }
+        let missing_permission = (learning || !bindings.is_empty()) && !::platform::input::has_permission();
+        let language = m.config.ui.language;
+        let languages = crate::i18n::Language::ALL.iter().map(|l| (l.label().to_string(), *l)).collect();
+        let hide_notifications = m.config.hide_notifications;
+        v_flex()
+            .gap_6()
+            .child(group(
+                tr("Aplicación", "App"),
+                [
+                    Some(row(
+                        tr("Idioma", "Language"),
+                        None,
+                        choice("language", main, languages, language, false, |m, l, cx| m.set_language(l, cx)),
+                        cx,
+                    )),
+                    // Windows has no notification filter for screen captures.
+                    cfg!(target_os = "macos").then(|| row(
+                        tr("Ocultar las notificaciones", "Hide notifications"),
+                        Some(tr(
+                            "Los avisos de macOS no salen en el directo ni en las grabaciones al capturar la pantalla. Tú los sigues viendo.",
+                            "macOS notifications stay out of your stream and recordings when you capture the screen. You still see them.",
+                        )),
+                        Switch::new("hide-notifications")
+                            .checked(hide_notifications)
+                            .on_change(on(main, |m, on: &bool, _, cx| m.set_hide_notifications(*on, cx))),
+                        cx,
+                    )),
+                ]
+                .into_iter()
+                .flatten(),
+                cx,
+            ))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(group_title(tr("Botones del ratón", "Mouse buttons"), cx))
+                    .when(missing_permission, |el| {
+                        // El aviso se va solo al volver a la app con el permiso
+                        // dado: la ventana se repinta al activarse.
+                        el.child(
+                            notice(
+                                tr(
+                                    "Falta el permiso de Accesibilidad: actívalo para Midulive en Ajustes del Sistema.",
+                                    "Accessibility permission missing: turn it on for Midulive in System Settings.",
+                                ),
+                                cx,
+                            )
+                            .child(
+                                Button::new("mouse-permission")
+                                    .xsmall()
+                                    .outline()
+                                    .flex_none()
+                                    .icon(IconName::ExternalLink)
+                                    .label(tr("Dar permiso", "Grant permission"))
+                                    .on_click(|_, _, cx| {
+                                        ::platform::input::request_permission();
+                                        cx.open_url(::platform::input::PERMISSION_SETTINGS_URL);
+                                    }),
+                            ),
+                        )
+                    })
+                    .child(card(rows, cx))
+                    .child(footnote(
+                        tr(
+                            "Los botones extra del ratón (la rueda y los laterales; nunca el izquierdo ni el derecho) funcionan aunque estés en otra app, y allí dejan de hacer lo que hacían: por ejemplo, atrás y adelante en el navegador.",
+                            "Extra mouse buttons (the wheel and side buttons; never left or right) work even while you're in another app, and stop doing what they did there: back and forward in the browser, for example.",
+                        ),
+                        cx,
+                    ))
+                    .when(!learning, |el| {
+                        el.child(
+                            h_flex().pt_1().child(
+                                Button::new("mouse-learn")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label(tr("Asignar botón", "Assign button"))
+                                    .on_click(on(main, |m, _: &ClickEvent, _, cx| m.learn_mouse_button(true, cx))),
+                            ),
+                        )
+                    }),
+            )
     }
 }
 
@@ -1308,7 +1648,8 @@ impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         RENDERS.with(|n| n.set(n.get() + 1));
-        let body = match self.tab {
+        let tab = self.tab;
+        let body = match tab {
             0 => self.stream_tab(cx),
             1 => self.output_tab(cx),
             2 => self.video_tab(cx),
@@ -1316,7 +1657,33 @@ impl Render for SettingsView {
             4 => self.record_tab(cx),
             _ => self.mouse_tab(cx),
         };
-        // Las pestañas las pinta el diálogo (ver `open_tab`): aquí sólo el cuerpo.
-        div().size_full().child(v_flex().size_full().pr_2().overflow_y_scrollbar().child(body))
+        let theme = cx.theme();
+        // La barra lateral la pinta `SettingsNav` (ver `open_with`): aquí la cabecera y el cuerpo.
+        v_flex()
+            .size_full()
+            .child(
+                v_flex()
+                    .flex_none()
+                    .gap_1()
+                    .pl_8()
+                    // Hueco para el botón de cerrar del diálogo.
+                    .pr_12()
+                    .pt_6()
+                    .pb_4()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(div().text_xl().font_semibold().child(tabs()[tab]))
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(section_lead(tab))),
+            )
+            .child(
+                div().flex_1().min_h_0().child(
+                    v_flex()
+                        .size_full()
+                        .child(body.px_8().pt_6().pb_8())
+                        .overflow_y_scrollbar()
+                        // Cada sección con su desplazamiento: al cambiar de una a otra se empieza arriba.
+                        .id(("settings-body", tab)),
+                ),
+            )
     }
 }

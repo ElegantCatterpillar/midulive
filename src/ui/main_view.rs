@@ -488,8 +488,8 @@ impl MainView {
         let streaming = self.engine.is_streaming();
         if on {
             if !dest.is_configured() {
-                // Sin clave no se puede activar: se abre directamente la configuración.
-                settings::open(self, window, cx);
+                // Sin clave no se puede activar: se abre su configuración, desplegada.
+                settings::open_destination(self, id, window, cx);
                 return;
             }
             if dest.needs_vertical() && !self.config.vertical.enabled {
@@ -931,6 +931,13 @@ impl MainView {
         super::set_menus(cx);
         self.settings_changed(cx);
         cx.refresh_windows();
+    }
+
+    /// Ajustes → General: los avisos de macOS no salen en las capturas.
+    pub fn set_hide_notifications(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.config.hide_notifications = on;
+        self.engine.set_hide_notifications(on);
+        self.settings_changed(cx);
     }
 
     pub fn set_mouse_action(&mut self, button: i64, action: MouseAction, cx: &mut Context<Self>) {

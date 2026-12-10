@@ -23,9 +23,10 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSArray, NSError, NSNumber, NSString};
 use objc2_screen_capture_kit::{
-    SCCaptureResolutionType, SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate,
-    SCStreamOutput, SCStreamOutputType, SCWindow,
+    SCCaptureResolutionType, SCContentFilter, SCDisplay, SCRunningApplication, SCShareableContent, SCStream,
+    SCStreamConfiguration, SCStreamDelegate, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
+use objc2_app_kit::NSRunningApplication;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -210,8 +211,10 @@ impl Shareable {
 }
 
 /// Pide a ScreenCaptureKit el contenido capturable; `then` se llama una vez
-/// (en una cola del sistema) con el resultado, o `None` si falla.
-pub fn fetch_shareable(then: impl Fn(Option<&Shareable>) + Send + 'static) {
+/// (en una cola del sistema) con el resultado, o `None` si falla. Con
+/// `on_screen_only`, sólo las ventanas visibles y las apps que tienen alguna;
+/// sin él, también las demás (el Centro de notificaciones, para ocultarlo).
+pub fn fetch_shareable(on_screen_only: bool, then: impl Fn(Option<&Shareable>) + Send + 'static) {
     let block = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
         crate::from_system(|| {
             // SAFETY: ScreenCaptureKit pasa objetos válidos durante la llamada (o nulos).
@@ -229,9 +232,69 @@ pub fn fetch_shareable(then: impl Fn(Option<&Shareable>) + Send + 'static) {
     // (se llama en otra cola).
     autoreleasepool(|_| unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-            true, true, &block,
+            true,
+            on_screen_only,
+            &block,
         );
     });
+}
+
+/// App que dibuja los avisos de macOS (banners, alertas y el propio Centro de notificaciones).
+const NOTIFICATION_CENTER: &str = "com.apple.notificationcenterui";
+
+/// Procesos del Centro de notificaciones en marcha, ordenados. Si cambian, se ha
+/// reiniciado y hay que rehacer los filtros que lo ocultan (van por proceso).
+pub fn notification_center_pids() -> Vec<i32> {
+    autoreleasepool(|_| {
+        let id = NSString::from_str(NOTIFICATION_CENTER);
+        let mut pids: Vec<i32> = NSRunningApplication::runningApplicationsWithBundleIdentifier(&id)
+            .iter()
+            .filter(|app| !app.isTerminated())
+            .map(|app| app.processIdentifier())
+            .collect();
+        pids.sort_unstable();
+        pids
+    })
+}
+
+/// Filtro de una pantalla entera. Con `hide_notifications`, sin el Centro de
+/// notificaciones: ni sus ventanas (también las que abra después, porque el
+/// filtro va por app) ni su audio.
+///
+/// # Safety
+/// `display` y `content` son objetos válidos de ScreenCaptureKit.
+unsafe fn display_filter(
+    display: &SCDisplay,
+    content: &SCShareableContent,
+    hide_notifications: bool,
+) -> Retained<SCContentFilter> {
+    let windows = NSArray::<SCWindow>::new();
+    if !hide_notifications {
+        // SAFETY: ver la función.
+        return unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), display, &windows) };
+    }
+    // SAFETY: contenido válido; `bundleIdentifier` se lee como `Option` porque
+    // los procesos sin bundle devuelven `nil` pese a la anotación `nonnull` del SDK.
+    let apps: Vec<Retained<SCRunningApplication>> = unsafe { content.applications() }
+        .iter()
+        .filter(|app| {
+            let id: Option<Retained<NSString>> = unsafe { msg_send![&**app, bundleIdentifier] };
+            id.is_some_and(|id| id.to_string() == NOTIFICATION_CENTER)
+        })
+        .collect();
+    if apps.is_empty() {
+        log::debug!("El Centro de notificaciones no está en marcha: no hay nada que ocultar");
+    }
+    let apps = NSArray::from_retained_slice(&apps);
+    // SAFETY: ver la función; las apps son del mismo contenido que la pantalla.
+    unsafe {
+        SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+            SCContentFilter::alloc(),
+            display,
+            &apps,
+            &windows,
+        )
+    }
 }
 
 /// Qué capturar.
@@ -259,6 +322,10 @@ pub struct StreamOptions {
     /// Sólo la pantalla pedida: sin ella no se captura otra (al reabrir una
     /// captura en directo, cambiar de pantalla podría enseñar otra cosa).
     pub exact_display: bool,
+    /// En capturas de pantalla y del audio del sistema, sin los avisos de macOS
+    /// (ver `display_filter`). El contenido tiene que incluir las apps sin
+    /// ventanas visibles: `fetch_shareable(false, …)`.
+    pub hide_notifications: bool,
 }
 
 /// `SCStreamErrorUserStopped`: el usuario paró la captura desde la barra de menús.
@@ -317,19 +384,19 @@ impl ScreenStream {
                         let display = if options.exact_display { exact? } else { exact.or_else(|| displays.iter().next())? };
                         display_id = Some(display.displayID());
                         config.setShowsCursor(*cursor);
-                        let empty = NSArray::<SCWindow>::new();
-                        SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &empty)
+                        display_filter(&display, content, options.hide_notifications)
                     }
                     StreamTarget::Window(id) => {
                         let windows = content.windows();
-                        let window = windows.iter().find(|w| w.windowID() == *id)?;
+                        // Como con `fetch_shareable(true, …)`: una ventana minimizada o
+                        // en otro escritorio no se captura (se espera a que vuelva).
+                        let window = windows.iter().find(|w| w.windowID() == *id && w.isOnScreen())?;
                         config.setShowsCursor(false);
                         SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
                     }
                     StreamTarget::SystemAudio => {
                         let display = displays.iter().next()?;
-                        let empty = NSArray::<SCWindow>::new();
-                        SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &empty)
+                        display_filter(&display, content, options.hide_notifications)
                     }
                 };
                 if audio_only {
