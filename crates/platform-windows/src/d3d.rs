@@ -821,6 +821,49 @@ impl Gpu {
         Some(texture)
     }
 
+    /// A new NV12 texture of `size` holding `frame`, a frame of this device,
+    /// scaled with filtering and kept in the frame's matrix and range.
+    /// `None` when the frame is elsewhere or the device can't draw NV12.
+    pub fn scale_frame(
+        &self,
+        frame: &PixelBuffer,
+        size: (u32, u32),
+        targets: &mut Option<Targets>,
+    ) -> Option<ID3D11Texture2D> {
+        let image = frame.gpu_image()?;
+        if !self.nv12 || !std::ptr::eq(Arc::as_ptr(&image.gpu), self) {
+            return None;
+        }
+        let source = self.upload_frame(frame)?;
+        let texture = self.nv12_texture(size, None)?;
+        let luma = self.plane_target(&texture, DXGI_FORMAT_R8_UNORM)?;
+        let chroma = self.plane_target(&texture, DXGI_FORMAT_R8G8_UNORM)?;
+        let t = &*self.targets_of(targets, size)?;
+        let quad = Quad {
+            fill: Fill::Texture(&source),
+            bounds: [0, 0, size.0, size.1],
+            rect: [0.0, 0.0, size.0 as f32, size.1 as f32],
+            region: [0.0, 0.0, 1.0, 1.0],
+            opacity: 1.0,
+            shape: None,
+        };
+        let video_range = frame.pixel_format() == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        let p = self.lock();
+        // SAFETY: every resource belongs to this device and lives until the
+        // end of the call; the context is used under the lock.
+        unsafe {
+            self.draw(
+                &p,
+                t,
+                0,
+                &[quad],
+                flags(frame.is_bt601(), video_range),
+                [&luma, &chroma],
+            );
+        }
+        Some(texture)
+    }
+
     /// A new NV12 texture from contiguous planes: `size.1` rows of luma,
     /// then the chroma rows, all `size.0` bytes long.
     pub fn upload_nv12(&self, size: (u32, u32), data: &[u8]) -> Option<ID3D11Texture2D> {

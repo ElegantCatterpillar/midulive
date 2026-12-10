@@ -13,7 +13,7 @@ use crate::engine::sys::PixelBuffer;
 use crate::i18n::tr;
 use anyhow::{Result, anyhow, bail};
 use platform::mf::{self, Encoded, VideoSettings};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -54,14 +54,81 @@ pub struct FrameTick {
     pub align: u64,
 }
 
-/// Keyframe schedule shared by the qualities of one connection.
-pub struct KeyframeClock {
-    _private: (),
+/// A recovery request only brings the keyframe forward if the next GOP would
+/// take longer than this (long keyframe intervals).
+const RECOVERY_MAX_WAIT_SEC: u64 = 3;
+/// No previous GOP.
+const NO_GOP: u64 = u64::MAX;
+
+/// When each keyframe goes. The qualities of one connection share it: the
+/// first encoder that reaches a tick decides for all of them. Otherwise a
+/// request that arrives while a tick is being encoded (from a destination's
+/// thread) would land on that tick in some qualities and on the next in others.
+pub struct KeyframeClock(Mutex<ClockState>);
+
+struct ClockState {
+    now: bool,
+    recovery: bool,
+    /// GOP (tick / ticks per GOP) of the last scheduled keyframe.
+    last_gop: u64,
+    last_key_tick: u64,
+    /// Last decided tick and whether it carried a keyframe.
+    decided: Option<(u64, bool)>,
 }
 
 impl KeyframeClock {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { _private: () })
+        Arc::new(Self(Mutex::new(ClockState {
+            now: true,
+            recovery: false,
+            last_gop: NO_GOP,
+            last_key_tick: NO_GOP,
+            decided: None,
+        })))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, ClockState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn request(&self, need: KeyframeNeed) {
+        let mut state = self.state();
+        match need {
+            KeyframeNeed::Now => state.now = true,
+            KeyframeNeed::Recovery => state.recovery = true,
+        }
+    }
+
+    /// Does this tick carry a keyframe? At the start of each GOP, when one was
+    /// asked for right away, or when a recovery would wait too long for the next GOP.
+    fn decide(&self, tick: FrameTick, keyframe_sec: u32) -> bool {
+        let mut state = self.state();
+        if let Some((index, keyframe)) = state.decided
+            && index == tick.index
+        {
+            return keyframe;
+        }
+        if !tick.index.is_multiple_of(tick.align.max(1)) {
+            return false;
+        }
+        let fps = u64::from(tick.fps.max(1));
+        let gop_ticks = (fps * u64::from(keyframe_sec.clamp(1, 10))).max(1);
+        let gop = tick.index / gop_ticks;
+        let scheduled = std::mem::replace(&mut state.last_gop, gop) != gop;
+        let now = std::mem::take(&mut state.now);
+        let recovery = state.recovery && {
+            let max_wait = RECOVERY_MAX_WAIT_SEC * fps;
+            let until_next = gop_ticks - tick.index % gop_ticks;
+            let last = state.last_key_tick;
+            until_next > max_wait && (last == NO_GOP || tick.index.saturating_sub(last) >= max_wait)
+        };
+        let keyframe = scheduled || now || recovery;
+        if keyframe {
+            state.recovery = false;
+            state.last_key_tick = tick.index;
+        }
+        state.decided = Some((tick.index, keyframe));
+        keyframe
     }
 }
 
@@ -83,7 +150,8 @@ pub struct VideoEncoder {
     jobs: Mutex<Option<SyncSender<Job>>>,
     worker: Option<JoinHandle<()>>,
     counters: Arc<Counters>,
-    keyframe_pending: AtomicBool,
+    keyframes: Arc<KeyframeClock>,
+    keyframe_sec: u32,
     bitrate_kbps: AtomicU32,
     /// Bitrate the worker applies before its next frame; 0 = none. Kept out
     /// of the job queue so a change never waits behind queued frames.
@@ -110,7 +178,7 @@ impl VideoEncoder {
         track: u8,
         _input_size: (u32, u32),
         sink: PacketSink,
-        _keyframes: Arc<KeyframeClock>,
+        keyframes: Arc<KeyframeClock>,
     ) -> Result<Self> {
         let settings = settings(cfg);
         let counters = Arc::new(Counters {
@@ -205,7 +273,8 @@ impl VideoEncoder {
             jobs: Mutex::new(Some(jobs)),
             worker: Some(worker),
             counters,
-            keyframe_pending: AtomicBool::new(true),
+            keyframes,
+            keyframe_sec: cfg.keyframe_sec,
             bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps),
             pending_kbps,
             hardware,
@@ -241,8 +310,8 @@ impl VideoEncoder {
         true
     }
 
-    pub fn request(&self, _need: KeyframeNeed) {
-        self.keyframe_pending.store(true, Ordering::Relaxed);
+    pub fn request(&self, need: KeyframeNeed) {
+        self.keyframes.request(need);
     }
 
     /// Queues a frame. `false` when it was dropped (encoder busy or gone).
@@ -251,9 +320,9 @@ impl VideoEncoder {
         frame: &PixelBuffer,
         pts_ms: u64,
         duration_ms: u64,
-        _tick: FrameTick,
+        tick: FrameTick,
     ) -> bool {
-        let keyframe = self.keyframe_pending.swap(false, Ordering::Relaxed);
+        let keyframe = self.keyframes.decide(tick, self.keyframe_sec);
         let sent = self.send(Job::Frame {
             frame: frame.clone(),
             pts_ms,
@@ -263,7 +332,7 @@ impl VideoEncoder {
         if !sent {
             self.counters.failed.fetch_add(1, Ordering::Relaxed);
             if keyframe {
-                self.keyframe_pending.store(true, Ordering::Relaxed);
+                self.keyframes.request(KeyframeNeed::Now);
             }
         }
         sent
@@ -310,7 +379,11 @@ fn settings(cfg: &VideoEncoderConfig) -> VideoSettings {
         height: cfg.height & !1,
         fps,
         bitrate_bps: cfg.bitrate_kbps.max(1).saturating_mul(1000),
-        gop: fps.saturating_mul(cfg.keyframe_sec.max(1)),
+        // Keyframes are asked for by `KeyframeClock` on canvas ticks. The
+        // encoder only adds one if a second more passes without any (e.g. the
+        // canvas stops composing): with its own count, each quality would put
+        // it on a different frame.
+        gop: fps.saturating_mul(cfg.keyframe_sec.clamp(1, 10) + 1),
         profile: match cfg.profile {
             _ if hevc => 1, // Main 4:2:0 8-bit.
             H264Profile::Baseline => 66,
@@ -678,6 +751,28 @@ mod tests {
         assert!(!unit.keyframe);
         assert_eq!(unit.config, None);
         assert_eq!(unit.body, [0, 0, 0, 2, 0x41, 0x9A, 0, 0, 0, 2, 0x41, 0x9B]);
+    }
+
+    #[test]
+    fn qualities_sharing_a_clock_put_keyframes_on_the_same_tick() {
+        let clock = KeyframeClock::new();
+        let tick = |index| FrameTick {
+            index,
+            fps: 30,
+            align: 1,
+        };
+        // The first tick of each GOP carries one, for every quality.
+        assert!(clock.decide(tick(0), 2) && clock.decide(tick(0), 2));
+        assert!(!clock.decide(tick(1), 2));
+        // A request after the first quality decided tick 1 waits for tick 2 in all of them.
+        clock.request(KeyframeNeed::Now);
+        assert!(!clock.decide(tick(1), 2));
+        assert!(clock.decide(tick(2), 2) && clock.decide(tick(2), 2));
+        assert!(!clock.decide(tick(3), 2));
+        assert!(clock.decide(tick(60), 2), "the next GOP starts at 2 s");
+        // A recovery waits for the next GOP when it is close.
+        clock.request(KeyframeNeed::Recovery);
+        assert!(!clock.decide(tick(61), 2));
     }
 
     fn config() -> VideoEncoderConfig {

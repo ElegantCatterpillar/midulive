@@ -3,7 +3,7 @@
 //! events) and falls back to the software one (synchronous).
 
 use crate::cv::{PixelBuffer, Plane};
-use crate::d3d::Gpu;
+use crate::d3d::{Gpu, Targets};
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, OnceLock};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
@@ -166,6 +166,16 @@ impl Transform {
         self.refresh_output_info();
         self.message(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING)?;
         self.message(MFT_MESSAGE_NOTIFY_START_OF_STREAM)
+    }
+
+    /// Waits until an asynchronous transform asks for input, handling its output meanwhile.
+    fn wait_for_room(&mut self, out: &mut Vec<Encoded>) -> Result<(), Error> {
+        if let Some(events) = self.events.clone() {
+            while self.wanted == 0 {
+                self.next_event(&events, true, out)?;
+            }
+        }
+        Ok(())
     }
 
     /// Feeds one sample, first draining output if the transform is full.
@@ -372,6 +382,8 @@ pub struct VideoEncoder {
     /// The device frames are handed over on, when the encoder takes them as
     /// Direct3D 11 surfaces.
     d3d: Option<(Arc<Gpu>, IMFDXGIDeviceManager)>,
+    /// Render targets for frames scaled to the encoder's size on the GPU.
+    scaler: Option<Targets>,
 }
 
 impl VideoEncoder {
@@ -502,6 +514,13 @@ impl VideoEncoder {
                 CODECAPI_AVEncCommonLowLatency,
                 VARIANT::from(s.low_latency),
             );
+            // The newer switch, the one hardware encoders honor: without it
+            // they queue frames and apply a forced keyframe late.
+            set(
+                codec,
+                CODECAPI_AVLowLatencyMode,
+                VARIANT::from(s.low_latency),
+            );
         }
         // SAFETY: media types are plain attribute stores.
         unsafe {
@@ -535,6 +554,7 @@ impl VideoEncoder {
             height: s.height,
             hardware,
             d3d,
+            scaler: None,
         })
     }
 
@@ -558,11 +578,8 @@ impl VideoEncoder {
         duration: i64,
         keyframe: bool,
     ) -> Result<Vec<Encoded>, Error> {
-        if keyframe && let Some(codec) = &self.codec {
-            set(codec, CODECAPI_AVEncVideoForceKeyFrame, VARIANT::from(1u32));
-        }
-        let sample = match &self.d3d {
-            Some((gpu, _)) => self.surface_sample(gpu, frame)?,
+        let sample = match self.d3d.as_ref().map(|(gpu, _)| gpu.clone()) {
+            Some(gpu) => self.surface_sample(&gpu, frame)?,
             None => {
                 let mut sample = None;
                 self.nv12(frame, |len, fill| {
@@ -578,6 +595,13 @@ impl VideoEncoder {
             sample.SetSampleDuration(duration.max(1))?;
         }
         let mut out = Vec::new();
+        // Asked for only once the transform wants this input: an asynchronous
+        // encoder applies it to the next frame it takes, and while it waits
+        // for room it is still taking earlier ones.
+        self.transform.wait_for_room(&mut out)?;
+        if keyframe && let Some(codec) = &self.codec {
+            set(codec, CODECAPI_AVEncVideoForceKeyFrame, VARIANT::from(1u32));
+        }
         self.transform.push(&sample, &mut out)?;
         self.transform.pull(&mut out)?;
         Ok(out)
@@ -606,14 +630,16 @@ impl VideoEncoder {
     /// A sample holding `frame` in a texture of `gpu`. An NV12 frame of the
     /// encoder's size already on `gpu` is copied there; any other is
     /// converted on the CPU and uploaded.
-    fn surface_sample(&self, gpu: &Gpu, frame: &PixelBuffer) -> Result<IMFSample, Error> {
+    fn surface_sample(&mut self, gpu: &Gpu, frame: &PixelBuffer) -> Result<IMFSample, Error> {
         let size = (self.width, self.height);
         // A copy, because the pooled frame is drawn again while the encoder
-        // may still hold the sample.
-        let texture = frame
-            .gpu_image()
-            .filter(|image| image.size() == size)
-            .and_then(|image| gpu.copy_texture(image));
+        // may still hold the sample. A frame of another size is scaled on
+        // the GPU, which also filters it.
+        let texture = match frame.gpu_image() {
+            Some(image) if image.size() == size => gpu.copy_texture(image),
+            Some(_) => gpu.scale_frame(frame, size, &mut self.scaler),
+            None => None,
+        };
         let texture: ID3D11Texture2D = match texture {
             Some(texture) => texture,
             None => {
@@ -914,6 +940,91 @@ mod tests {
             frames.iter().all(|frame| !frame.has_cpu_copy()),
             "no frame was read back"
         );
+    }
+
+    #[test]
+    fn gpu_frames_of_another_size_are_scaled_without_a_readback() {
+        let Some(gpu) = crate::d3d::shared().filter(|gpu| gpu.nv12_frames()) else {
+            eprintln!("skipped: no NV12 render targets on this device");
+            return;
+        };
+        let mut encoder = match VideoEncoder::with_gpu(&settings(false, true), Some(gpu.clone())) {
+            Ok(encoder) if encoder.gpu_input() => encoder,
+            _ => {
+                eprintln!("skipped: no hardware encoder that takes Direct3D 11 surfaces");
+                return;
+            }
+        };
+        let (mut targets, mut pool) = (None, crate::d3d::FramePool::default());
+        let mut frames = Vec::new();
+        let mut out = Vec::new();
+        for i in 0..10 {
+            // Larger and smaller than the encoder's 320x180.
+            let size = if i % 2 == 0 { (1280, 720) } else { (160, 90) };
+            let frame = gpu
+                .render_frame(
+                    &mut targets,
+                    0x102030 * (i as u32 + 1),
+                    &[],
+                    size,
+                    false,
+                    true,
+                    &mut pool,
+                )
+                .unwrap();
+            frames.push(frame.clone());
+            out.extend(
+                encoder
+                    .encode(&frame, i * 333_333, 333_333, i == 0)
+                    .unwrap(),
+            );
+        }
+        out.extend(encoder.finish().unwrap());
+        assert_keyframe_first(&out);
+        assert_eq!(out.len(), 10);
+        assert!(
+            frames.iter().all(|frame| !frame.has_cpu_copy()),
+            "no frame was read back"
+        );
+    }
+
+    #[test]
+    fn forced_keyframes_land_on_the_frame_that_asked() {
+        for hevc in [false, true] {
+            let mut s = settings(hevc, true);
+            s.gop = 300;
+            let Ok(mut encoder) = VideoEncoder::new(&s) else {
+                continue;
+            };
+            let frame = PixelBufferMut::new(
+                320,
+                180,
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                ColorMatrix::Bt709,
+            )
+            .unwrap()
+            .into_shared();
+            let mut out = Vec::new();
+            for i in 0..40i64 {
+                out.extend(
+                    encoder
+                        .encode(&frame, i * 333_333, 333_333, matches!(i, 0 | 12 | 25))
+                        .unwrap(),
+                );
+            }
+            out.extend(encoder.finish().unwrap());
+            let keys: Vec<i64> = out
+                .iter()
+                .filter(|e| e.keyframe)
+                .map(|e| e.time / 333_333)
+                .collect();
+            assert_eq!(
+                keys,
+                [0, 12, 25],
+                "hevc={hevc} hardware={}",
+                encoder.hardware()
+            );
+        }
     }
 
     #[test]
