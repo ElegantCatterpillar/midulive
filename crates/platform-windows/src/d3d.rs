@@ -293,6 +293,8 @@ pub struct Texture {
     width: u32,
     height: u32,
     flags: i32,
+    /// A pooled frame drawn in place stays reserved while this lives.
+    _frame: Option<Arc<GpuImage>>,
 }
 
 pub enum Fill<'a> {
@@ -677,6 +679,7 @@ impl Gpu {
                 width: image.size.0,
                 height: image.size.1,
                 flags: 0,
+                _frame: Some(image.clone()),
             });
         }
         let lock = frame.lock_read()?;
@@ -725,6 +728,7 @@ impl Gpu {
             width: size.0,
             height: size.1,
             flags,
+            _frame: None,
         })
     }
 
@@ -747,6 +751,7 @@ impl Gpu {
             width: width as u32,
             height: height as u32,
             flags: 0,
+            _frame: None,
         })
     }
 
@@ -1056,6 +1061,25 @@ mod tests {
         drop(first);
         let third = gpu.copy_frame(&source, (6, 4), &mut pool).unwrap();
         assert_eq!(raw(&third), held, "a released texture is reused");
+    }
+
+    #[test]
+    fn a_drawn_texture_keeps_its_pooled_frame() {
+        let gpu = shared().expect("Direct3D 11 or WARP");
+        let (source, _) = counting_texture(&gpu);
+        let mut pool = FramePool::default();
+        let raw = |f: &PixelBuffer| f.gpu_image().unwrap().texture.as_raw();
+        let first = gpu.copy_frame(&source, (6, 4), &mut pool).unwrap();
+        let held = raw(&first);
+        let texture = gpu.upload_frame(&first).unwrap();
+        drop(first);
+        let second = gpu.copy_frame(&source, (6, 4), &mut pool).unwrap();
+        assert_ne!(
+            raw(&second),
+            held,
+            "a texture still drawn is not overwritten"
+        );
+        drop(texture);
     }
 
     #[test]
