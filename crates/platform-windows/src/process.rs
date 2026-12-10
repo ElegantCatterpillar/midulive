@@ -5,6 +5,7 @@ use windows::Win32::System::Power::{
     PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired, PowerRequestSystemRequired, PowerSetRequest,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::SystemInformation::{GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO};
 use windows::Win32::System::SystemServices::POWER_REQUEST_CONTEXT_VERSION;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetProcessTimes, POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT,
@@ -80,8 +81,22 @@ pub fn sysctl_string(name: &str) -> Option<String> {
 pub fn sysctl_u64(name: &str) -> Option<u64> {
     match name {
         "hw.ncpu" | "hw.logicalcpu" => std::thread::available_parallelism().ok().map(|n| n.get() as u64),
+        "hw.memsize" => memory_status().map(|m| m.ullTotalPhys),
+        "hw.pagesize" => Some(page_size()),
+        "vm.page_free_count" => memory_status().map(|m| m.ullAvailPhys / page_size()),
         _ => None,
     }
+}
+
+fn memory_status() -> Option<MEMORYSTATUSEX> {
+    let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    unsafe { GlobalMemoryStatusEx(&mut status) }.ok().map(|()| status)
+}
+
+fn page_size() -> u64 {
+    let mut info = SYSTEM_INFO::default();
+    unsafe { GetSystemInfo(&mut info) };
+    u64::from(info.dwPageSize).max(1)
 }
 
 /// Keeps the system (and, if asked, the display) awake while it lives.
@@ -163,6 +178,13 @@ impl Drop for Activity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_the_physical_memory() {
+        let total = sysctl_u64("hw.memsize").expect("total memory");
+        let free = sysctl_u64("vm.page_free_count").unwrap() * sysctl_u64("hw.pagesize").unwrap();
+        assert!(total > 0 && free > 0 && free <= total);
+    }
 
     #[test]
     fn activity_keeps_the_system_awake_and_the_display_only_when_asked() {
