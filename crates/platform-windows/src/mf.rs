@@ -387,7 +387,13 @@ impl VideoEncoder {
         if s.hardware {
             // Frames are uploaded into NV12 textures the device must be
             // able to create, which `nv12_frames` checks.
-            if let Some(gpu) = gpu.filter(|gpu| gpu.nv12_frames()) {
+            let gpu = gpu.filter(|gpu| {
+                gpu.nv12_frames() || {
+                    log::info!("Hardware video encoder without GPU frames: no NV12 textures");
+                    false
+                }
+            });
+            if let Some(gpu) = gpu {
                 match Self::open(s, true, Some(gpu)) {
                     Ok(encoder) => return Ok(encoder),
                     Err(e) => log::info!("Hardware video encoder without GPU frames: {e}"),
