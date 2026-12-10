@@ -24,6 +24,7 @@ pub struct Asset {
     path: String,
     duration: Option<Duration>,
     has_audio: bool,
+    video_size: Option<(u32, u32)>,
 }
 
 impl Asset {
@@ -36,10 +37,17 @@ impl Asset {
             .map(|ticks| Duration::from_nanos(ticks.saturating_mul(100)));
         // SAFETY: valid reader.
         let has_audio = unsafe { reader.GetNativeMediaType(AUDIO, 0) }.is_ok();
+        // SAFETY: valid reader; the frame size is a packed VT_UI8.
+        let video_size = unsafe { reader.GetNativeMediaType(VIDEO, 0) }
+            .and_then(|kind| unsafe { kind.GetUINT64(&MF_MT_FRAME_SIZE) })
+            .ok()
+            .map(|value| ((value >> 32) as u32, value as u32))
+            .filter(|&(width, height)| width > 0 && height > 0);
         Ok(Self {
             path: path.to_string(),
             duration,
             has_audio,
+            video_size,
         })
     }
 
@@ -50,6 +58,11 @@ impl Asset {
 
     pub fn has_audio(&self) -> bool {
         self.has_audio
+    }
+
+    /// Size of the first video stream as it is decoded, if the file has one.
+    pub fn video_size(&self) -> Option<(u32, u32)> {
+        self.video_size
     }
 
     /// A pass from `start`, with images only if `with_video`.
@@ -375,6 +388,7 @@ mod tests {
         let duration = asset.duration().unwrap();
         assert!((1900..2200).contains(&duration.as_millis()), "{duration:?}");
         assert!(asset.has_audio());
+        assert_eq!(asset.video_size(), Some((160, 90)));
         let reader = asset.reader(Duration::ZERO, true, 48_000, 2).unwrap();
         let (mut frames, mut last) = (0, None);
         while let Some(frame) = reader.next_video() {

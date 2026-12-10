@@ -72,9 +72,12 @@ impl Machine for System {
         if !Path::new(path).is_file() {
             return None;
         }
-        // TODO(windows): leer el tamaño con Media Foundation.
+        // Media Foundation entrega los fotogramas sin girar, así que el tamaño es el decodificado.
         #[cfg(windows)]
-        return None;
+        return platform::media::Asset::open(path)
+            .ok()?
+            .video_size()
+            .map(|(w, h)| (w as f32, h as f32));
         #[cfg(target_os = "macos")]
         objc2::rc::autoreleasepool(|_| {
             let (size, turn) = platform::av::Asset::open(path).video_geometry()?;
@@ -89,10 +92,16 @@ impl Machine for System {
     }
 }
 
-// TODO(windows): enumerar monitores (EnumDisplayMonitors) para mapear las capturas de OBS.
+/// Monitores tal como los identifica la captura de Windows: el número de `\\.\DISPLAYn` y su nombre.
+/// El principal va primero, como en macOS, porque es al que se cae si OBS no indica pantalla.
 #[cfg(windows)]
 fn system_displays() -> Vec<ObsDisplay> {
-    Vec::new()
+    let mut displays = platform::capture::displays();
+    displays.sort_by_key(|d| !d.primary);
+    displays
+        .into_iter()
+        .map(|d| ObsDisplay { id: d.id, uuid: d.name, pixels: (d.width, d.height) })
+        .collect()
 }
 
 #[cfg(target_os = "macos")]
@@ -1494,5 +1503,23 @@ mod tests {
         assert_eq!(capture_fit((3840.0, 2160.0), (1920.0, 1080.0)), 0.5);
         let ini = Ini::parse("\u{feff}[A]\nk = v\n;c\n[B]\nn=2\nempty=\n");
         assert_eq!((ini.get("A", "k"), ini.num("B", "n"), ini.get("B", "empty")), (Some("v"), Some(2.0), None));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lists_the_connected_displays_with_the_main_one_first() {
+        let displays = System.displays();
+        assert!(!displays.is_empty());
+        assert!(displays.iter().all(|d| d.pixels.0 > 0 && d.pixels.1 > 0 && d.uuid.starts_with(r"\\.\DISPLAY")));
+        assert_eq!(displays[0].id, crate::engine::devices::main_display_id());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_has_no_video_size_for_a_file_that_is_not_a_video() {
+        let path = std::env::temp_dir().join("midulive-obs-import-not-a-video.mp4");
+        std::fs::write(&path, b"not a video").unwrap();
+        assert_eq!(System.video_size(path.to_str().unwrap()), None);
+        let _ = std::fs::remove_file(path);
     }
 }

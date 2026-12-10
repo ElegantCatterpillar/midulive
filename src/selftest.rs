@@ -365,11 +365,15 @@ fn save_png(frame: Option<crate::engine::sys::PixelBuffer>, path: &str) {
         eprintln!("sin frame para {path}");
         return;
     };
-    // TODO(windows): escribir el PNG con WIC.
     #[cfg(windows)]
     {
-        let _ = frame;
-        eprintln!("no se pudo guardar {path}: sin soporte en Windows");
+        let written = crate::engine::compositor::to_bgra(&frame)
+            .ok_or_else(|| "no se pudo leer el frame".to_string())
+            .and_then(|bgra| platform::wic::write_png(path, frame.width() as u32, frame.height() as u32, &bgra));
+        match written {
+            Ok(()) => println!("PNG {path}"),
+            Err(e) => eprintln!("no se pudo guardar {path}: {e}"),
+        }
     }
     #[cfg(target_os = "macos")]
     objc2::rc::autoreleasepool(|_| {

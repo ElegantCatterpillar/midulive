@@ -1,9 +1,10 @@
-//! Image files decoded with the Windows Imaging Component (WIC).
+//! Image files decoded and encoded with the Windows Imaging Component (WIC).
 
-use windows::Win32::Foundation::GENERIC_READ;
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameDecode,
-    IWICImagingFactory, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
+    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
+    GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameDecode, IWICImagingFactory,
+    WICBitmapEncoderNoCache, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -66,6 +67,46 @@ pub fn decode(bytes: &[u8]) -> Result<Image, String> {
     }
     .map_err(message)?;
     convert(unsafe { decoder.GetFrame(0) }.map_err(message)?)
+}
+
+/// Writes top-down BGRA pixels, `width * 4` bytes per row, as a PNG file at `path`.
+pub fn write_png(path: &str, width: u32, height: u32, bgra: &[u8]) -> Result<(), String> {
+    let message = |e: windows::core::Error| e.message().to_string();
+    let stride = width as usize * 4;
+    if width == 0 || height == 0 || bgra.len() < stride * height as usize {
+        return Err(format!("no pixels for a {width}x{height} image"));
+    }
+    let factory = factory().map_err(message)?;
+    // SAFETY: WIC calls on objects created here; `bgra` holds every row, as checked above.
+    unsafe {
+        let stream = factory.CreateStream().map_err(message)?;
+        stream
+            .InitializeFromFilename(&HSTRING::from(path), GENERIC_WRITE.0)
+            .map_err(message)?;
+        let encoder = factory
+            .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
+            .map_err(message)?;
+        encoder
+            .Initialize(&stream, WICBitmapEncoderNoCache)
+            .map_err(message)?;
+        let (mut frame, mut options) = (None, None);
+        encoder
+            .CreateNewFrame(&mut frame, &mut options)
+            .map_err(message)?;
+        let frame = frame.ok_or("no PNG frame")?;
+        frame.Initialize(options.as_ref()).map_err(message)?;
+        frame.SetSize(width, height).map_err(message)?;
+        let mut format = GUID_WICPixelFormat32bppBGRA;
+        frame.SetPixelFormat(&mut format).map_err(message)?;
+        if format != GUID_WICPixelFormat32bppBGRA {
+            return Err("the PNG encoder does not take BGRA".into());
+        }
+        frame
+            .WritePixels(height, stride as u32, &bgra[..stride * height as usize])
+            .map_err(message)?;
+        frame.Commit().map_err(message)?;
+        encoder.Commit().map_err(message)
+    }
 }
 
 fn convert(frame: IWICBitmapFrameDecode) -> Result<Image, String> {
@@ -161,6 +202,22 @@ mod tests {
         assert_eq!((image.width, image.height), (2, 1));
         assert_eq!(&image.data[..4], &[0, 0, 255, 255]);
         assert_eq!(&image.data[4..], &[128, 128, 128, 128]);
+    }
+
+    #[test]
+    fn writes_bgra_as_a_png_that_reads_back_the_same() {
+        let path = std::env::temp_dir().join("midulive-wic-write-test.png");
+        let path = path.to_str().unwrap();
+        // Opaque pixels, so premultiplied and straight BGRA are equal.
+        let pixels = [
+            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 1, 2, 3, 255,
+        ];
+        write_png(path, 2, 2, &pixels).unwrap();
+        let image = load(path).unwrap();
+        assert_eq!((image.width, image.height), (2, 2));
+        assert_eq!(image.data, pixels);
+        assert!(write_png(path, 3, 2, &pixels).is_err());
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
