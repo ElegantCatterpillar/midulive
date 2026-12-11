@@ -38,6 +38,7 @@ function Install-Midulive {
     }
 
     $temp = Join-Path ([IO.Path]::GetTempPath()) ("midulive-" + [Guid]::NewGuid())
+    $keep = $false
     New-Item -ItemType Directory $temp | Out-Null
     try {
         Write-Host "Downloading Midulive $($release.tag_name)..."
@@ -52,9 +53,13 @@ function Install-Midulive {
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpacked)
         if (-not (Test-Path (Join-Path $unpacked 'midulive.exe'))) { throw 'The package has no midulive.exe.' }
         if ($publisher) {
-            $signature = Get-AuthenticodeSignature (Join-Path $unpacked 'midulive.exe')
-            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -ne $publisher) {
-                throw "midulive.exe is not signed by $publisher ($($signature.Status))."
+            # Every program file in the package, not just midulive.exe: a DLL next to
+            # it would load into the app too.
+            Get-ChildItem $unpacked -Recurse -File -Include *.exe, *.dll | ForEach-Object {
+                $signature = Get-AuthenticodeSignature $_.FullName
+                if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -ne $publisher) {
+                    throw "$($_.Name) is not signed by $publisher ($($signature.Status))."
+                }
             }
         }
         # The previous version moves aside and comes back if the new one can't take its place.
@@ -63,11 +68,15 @@ function Install-Midulive {
         New-Item -ItemType Directory (Split-Path $dir) -Force | Out-Null
         try { Move-Item $unpacked $dir }
         catch {
-            if (Test-Path $previous) { Move-Item $previous $dir }
+            if (Test-Path $previous) {
+                # If it can't come back either, the temporary folder keeps it.
+                try { Move-Item $previous $dir }
+                catch { $keep = $true; throw "Midulive could not be updated; the previous version is in $previous." }
+            }
             throw
         }
     } finally {
-        Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue
+        if (-not $keep) { Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue }
     }
 
     $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Midulive.lnk'

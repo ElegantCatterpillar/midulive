@@ -15,8 +15,13 @@ fn main() {
     }
 
     // En Windows, el icono y el nombre del programa van como recursos dentro del .exe.
+    // Solo con el toolchain MSVC: el .res de rc.exe no lo enlaza el de GNU.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        windows_resources(&root);
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            windows_resources(&root);
+        } else {
+            println!("cargo:warning=the icon and version resources need the MSVC toolchain: the .exe has no icon");
+        }
     }
 
     // Lo que ya viene en el entorno manda sobre `.env.local`. Si el archivo no

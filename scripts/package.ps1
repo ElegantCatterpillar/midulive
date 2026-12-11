@@ -42,6 +42,12 @@ if (-not $env:MIDULIVE_TWITCH_CLIENT_ID -and -not ((Test-Path .env.local) -and (
 cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 
+# Without rc.exe the build only warns, and Cargo can keep reusing that result
+# after the SDK is installed: refuse to package an .exe without its icon.
+if ((Get-Item target\release\midulive.exe).VersionInfo.ProductName -ne 'Midulive') {
+    throw 'midulive.exe has no icon or version: install the Windows SDK (rc.exe), run `cargo clean -p midulive` and package again.'
+}
+
 $stage = Join-Path dist 'windows'
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory $stage -Force | Out-Null
