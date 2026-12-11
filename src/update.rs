@@ -166,7 +166,7 @@ pub fn check(current: &Version) -> Result<Option<Release>> {
 /// Si esta app sabe instalar versiones nuevas: la de macOS siempre; la de
 /// Windows sólo con un publicador con el que comprobar las firmas.
 #[allow(clippy::const_is_empty)]
-fn updates_itself() -> bool {
+pub fn updates_itself() -> bool {
     cfg!(target_os = "macos") || (cfg!(windows) && !WINDOWS_PUBLISHER.is_empty())
 }
 

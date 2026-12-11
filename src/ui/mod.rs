@@ -325,15 +325,21 @@ fn bind_keys(cx: &mut App) {
 
 /// Menús de la app, en el idioma actual (se rehacen al cambiarlo).
 pub fn set_menus(cx: &mut App) {
+    // Sin forma de instalar versiones nuevas, «Buscar actualizaciones» siempre diría que no hay.
+    let check_updates = crate::update::updates_itself()
+        .then(|| MenuItem::action(tr("Buscar actualizaciones…", "Check for Updates…"), CheckForUpdates));
     cx.set_menus([
-        Menu::new("Midulive").items([
-            MenuItem::action(tr("Acerca de Midulive", "About Midulive"), ShowAbout),
-            MenuItem::action(tr("Buscar actualizaciones…", "Check for Updates…"), CheckForUpdates),
-            MenuItem::separator(),
-            MenuItem::action(tr("Ajustes…", "Settings…"), OpenSettings),
-            MenuItem::separator(),
-            MenuItem::action(tr("Salir de Midulive", "Quit Midulive"), Quit),
-        ]),
+        Menu::new("Midulive").items(
+            [Some(MenuItem::action(tr("Acerca de Midulive", "About Midulive"), ShowAbout)), check_updates]
+                .into_iter()
+                .flatten()
+                .chain([
+                    MenuItem::separator(),
+                    MenuItem::action(tr("Ajustes…", "Settings…"), OpenSettings),
+                    MenuItem::separator(),
+                    MenuItem::action(tr("Salir de Midulive", "Quit Midulive"), Quit),
+                ]),
+        ),
         Menu::new(tr("Edición", "Edit")).items([
             MenuItem::action(tr("Deshacer", "Undo"), Undo),
             MenuItem::action(tr("Rehacer", "Redo"), Redo),

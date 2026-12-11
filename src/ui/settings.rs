@@ -1554,7 +1554,6 @@ impl SettingsView {
                         choice("language", main, languages, language, false, |m, l, cx| m.set_language(l, cx)),
                         cx,
                     )),
-                    // Windows has no notification filter for screen captures.
                     cfg!(target_os = "macos").then(|| row(
                         tr("Ocultar las notificaciones", "Hide notifications"),
                         Some(tr(
@@ -1566,7 +1565,22 @@ impl SettingsView {
                             .on_change(on(main, |m, on: &bool, _, cx| m.set_hide_notifications(*on, cx))),
                         cx,
                     )),
-                    cfg!(target_os = "macos").then(|| row(
+                    // Windows has no notification filter for screen captures: point to Do Not Disturb instead.
+                    cfg!(windows).then(|| row(
+                        tr("No molestar", "Do not disturb"),
+                        Some(tr(
+                            "Windows no puede sacar sus avisos de una captura de pantalla. Activa «No molestar» antes de transmitir para que no salgan en el directo.",
+                            "Windows can't keep its notifications out of a screen capture. Turn on Do not disturb before you go live so they stay off your stream.",
+                        )),
+                        Button::new("do-not-disturb")
+                            .outline()
+                            .small()
+                            .icon(IconName::ExternalLink)
+                            .label(tr("Abrir ajustes", "Open settings"))
+                            .on_click(|_, _, cx| cx.open_url("ms-settings:notifications")),
+                        cx,
+                    )),
+                    crate::update::updates_itself().then(|| row(
                         tr("Buscar actualizaciones", "Check for updates"),
                         Some(tr(
                             "Al abrir la app y cada 6 horas. Si hay una versión nueva, sale un botón para instalarla arriba a la derecha; nunca se instala sola.",
