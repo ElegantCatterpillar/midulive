@@ -231,7 +231,7 @@ fn run(
         let mut session = match opened {
             Ok(session) => {
                 warned = false;
-                if !session.limit_rate(frame_interval) {
+                if !session.limit_rate(capture_floor(frame_interval)) {
                     log::debug!("This Windows copies capture frames at the display refresh rate");
                 }
                 session
@@ -618,6 +618,12 @@ fn run_mic(
     }
     // A stopped stream counts as a failed open: reopen once a device exists.
     state.settled.store(now_ms(), Ordering::Relaxed);
+}
+
+/// Windows delivers frames on vsync, so a floor of a full output interval
+/// rounds up to two vsyncs at 75 Hz (37.5 fps). Half still keeps the rate.
+fn capture_floor(frame_interval: Duration) -> Duration {
+    frame_interval / 2
 }
 
 #[cfg(test)]
