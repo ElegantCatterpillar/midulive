@@ -121,12 +121,28 @@ mod tests {
         found
     }
 
+    /// Runs `test` alone in a child process with `CHILD_DIR` set to `dir`.
+    /// Dumping a process suspends its other threads, so a dump taken while
+    /// sibling tests hold the heap or loader lock can hang the whole run.
+    fn run_alone(test: &str, dir: &std::path::Path) -> std::process::ExitStatus {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(CHILD_DIR, dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+    }
+
     #[test]
     fn writes_a_minidump_of_this_process() {
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            write_minidump(&PathBuf::from(dir).join("now.dmp"), None).expect("minidump");
+            return;
+        }
         let dir = scratch("write");
-        let path = dir.join("now.dmp");
-        write_minidump(&path, None).expect("minidump");
-        let bytes = std::fs::read(&path).unwrap();
+        assert!(run_alone("crash::tests::writes_a_minidump_of_this_process", &dir).success());
+        let bytes = std::fs::read(dir.join("now.dmp")).unwrap();
         assert_eq!(&bytes[..4], b"MDMP");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -159,13 +175,7 @@ mod tests {
             unreachable!();
         }
         let dir = scratch("child");
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "crash::tests::an_access_violation_leaves_a_dump_and_runs_the_hook", "--nocapture"])
-            .env(CHILD_DIR, &dir)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap();
+        let status = run_alone("crash::tests::an_access_violation_leaves_a_dump_and_runs_the_hook", &dir);
         assert_eq!(status.code().map(|c| c as u32), Some(0xC000_0005), "the child dies of the access violation");
         let found = dumps(&dir);
         assert_eq!(found.len(), 1, "{found:?}");
