@@ -15,6 +15,11 @@ function Get-Sha256($path) {
     finally { $stream.Dispose() }
 }
 
+# Once releases are signed, set this to the certificate's subject, as
+# (Get-AuthenticodeSignature midulive.exe).SignerCertificate.Subject prints it:
+# the installer then refuses a midulive.exe that the certificate didn't sign.
+$publisher = ''
+
 function Install-Midulive {
     $repo = if ($env:MIDULIVE_REPO) { $env:MIDULIVE_REPO } else { 'midudev/midulive' }
     if (-not [Environment]::Is64BitOperatingSystem) { throw 'Midulive needs 64-bit Windows.' }
@@ -46,6 +51,12 @@ function Install-Midulive {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpacked)
         if (-not (Test-Path (Join-Path $unpacked 'midulive.exe'))) { throw 'The package has no midulive.exe.' }
+        if ($publisher) {
+            $signature = Get-AuthenticodeSignature (Join-Path $unpacked 'midulive.exe')
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -ne $publisher) {
+                throw "midulive.exe is not signed by $publisher ($($signature.Status))."
+            }
+        }
         # The previous version moves aside and comes back if the new one can't take its place.
         $previous = Join-Path $temp 'previous'
         if (Test-Path $dir) { Move-Item $dir $previous }

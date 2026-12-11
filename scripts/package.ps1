@@ -4,6 +4,12 @@
 #   dist\Midulive-X.Y.Z-windows-x64.zip.sha256  its checksum
 #
 # Upload both to the GitHub release; scripts\install.ps1 installs from there.
+#
+# MIDULIVE_SIGN_THUMBPRINT signs midulive.exe with that code signing certificate
+# from the current user's store (a USB token or a cloud certificate such as
+# Certum SimplySign shows up there too). MIDULIVE_SIGNTOOL points to signtool.exe
+# when it isn't on the PATH or in the Windows SDK; MIDULIVE_SIGN_TIMESTAMP
+# changes the timestamp server.
 
 $ErrorActionPreference = 'Stop'
 
@@ -11,6 +17,16 @@ function Get-Sha256($path) {
     $stream = [IO.File]::OpenRead($path)
     try { -join ([Security.Cryptography.SHA256]::Create().ComputeHash($stream) | ForEach-Object { $_.ToString('x2') }) }
     finally { $stream.Dispose() }
+}
+
+function Find-SignTool {
+    if ($env:MIDULIVE_SIGNTOOL) { return $env:MIDULIVE_SIGNTOOL }
+    $onPath = Get-Command signtool.exe -ErrorAction SilentlyContinue
+    if ($onPath) { return $onPath.Source }
+    $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+        Sort-Object FullName | Select-Object -Last 1
+    if ($sdk) { return $sdk.FullName }
+    throw 'signtool.exe not found: install the Windows SDK or set MIDULIVE_SIGNTOOL.'
 }
 
 Set-Location (Split-Path $PSScriptRoot)
@@ -30,6 +46,18 @@ $stage = Join-Path dist 'windows'
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory $stage -Force | Out-Null
 Copy-Item target\release\midulive.exe, LICENSE, NOTICE.md, THIRD_PARTY_LICENSES.md $stage
+
+$exe = Join-Path $stage 'midulive.exe'
+if ($env:MIDULIVE_SIGN_THUMBPRINT) {
+    $signtool = Find-SignTool
+    $timestamp = if ($env:MIDULIVE_SIGN_TIMESTAMP) { $env:MIDULIVE_SIGN_TIMESTAMP } else { 'http://timestamp.digicert.com' }
+    & $signtool sign /sha1 $env:MIDULIVE_SIGN_THUMBPRINT /fd sha256 /tr $timestamp /td sha256 $exe
+    if ($LASTEXITCODE -ne 0) { throw 'signtool could not sign midulive.exe' }
+    & $signtool verify /pa $exe
+    if ($LASTEXITCODE -ne 0) { throw 'the signature of midulive.exe does not verify' }
+} else {
+    Write-Warning 'MIDULIVE_SIGN_THUMBPRINT is not set: midulive.exe goes unsigned.'
+}
 
 $zip = Join-Path dist $name
 Remove-Item $zip, "$zip.sha256" -ErrorAction SilentlyContinue
