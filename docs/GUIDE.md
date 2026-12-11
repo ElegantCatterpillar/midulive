@@ -21,6 +21,8 @@ macOS asks for camera, microphone and screen recording permission the first time
 | Arrows | Nudge the selected source |
 | `⌘+` / `⌘-` | Chat text size |
 
+On Windows, use `Ctrl` where these say `⌘` (for example `Ctrl+Shift+S`).
+
 ## Destinations
 
 | Platform | Where to find the key | Notes |
