@@ -132,6 +132,43 @@ impl KeyframeClock {
     }
 }
 
+/// Failed frames in a row before the encoder is rebuilt.
+const REBUILD_AFTER: u32 = 3;
+
+/// When a failing encoder is rebuilt. The first rebuild keeps the settings;
+/// if that one fails too, later ones use the software encoder. Each rebuild
+/// waits for twice as many failures as the one before, so an encoder that
+/// cannot be fixed is not recreated on every frame.
+#[derive(Default)]
+struct Recovery {
+    /// Failed frames since the last success or rebuild.
+    failures: u32,
+    /// Rebuilds since the last frame that encoded.
+    rebuilds: u32,
+}
+
+impl Recovery {
+    fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Counts a failed frame; `true` when the encoder should be rebuilt now.
+    fn failed(&mut self) -> bool {
+        self.failures += 1;
+        if self.failures < REBUILD_AFTER << self.rebuilds.min(5) {
+            return false;
+        }
+        self.failures = 0;
+        self.rebuilds += 1;
+        true
+    }
+
+    /// Whether this rebuild should skip the hardware encoder.
+    fn software(&self) -> bool {
+        self.rebuilds > 1
+    }
+}
+
 enum Job {
     Frame {
         frame: PixelBuffer,
@@ -210,6 +247,10 @@ impl VideoEncoder {
                     hevc: settings.hevc,
                     config: Vec::new(),
                 };
+                let mut recovery = Recovery::default();
+                // The next frame must be a keyframe: the encoder was rebuilt,
+                // or the keyframe asked for was lost.
+                let mut owe_keyframe = false;
                 for job in rx {
                     match job {
                         Job::Frame {
@@ -224,9 +265,11 @@ impl VideoEncoder {
                             }
                             let (time, duration) =
                                 (pts_ms as i64 * 10_000, duration_ms.max(1) as i64 * 10_000);
+                            let keyframe = keyframe || std::mem::take(&mut owe_keyframe);
                             match encoder.encode(&frame, time, duration, keyframe) {
                                 Ok(units) => {
                                     worker_counters.encoded.fetch_add(1, Ordering::Relaxed);
+                                    recovery.succeeded();
                                     out.emit(units);
                                 }
                                 Err(e) => {
@@ -234,6 +277,14 @@ impl VideoEncoder {
                                         worker_counters.failed.fetch_add(1, Ordering::Relaxed) + 1;
                                     if failed.is_power_of_two() {
                                         log::warn!("Video encode failed ({failed} so far): {e}");
+                                    }
+                                    // Otherwise the stream waits a whole GOP to recover.
+                                    owe_keyframe = keyframe;
+                                    if recovery.failed()
+                                        && let Some(fresh) = rebuild(&settings, recovery.software())
+                                    {
+                                        encoder = fresh;
+                                        owe_keyframe = true;
                                     }
                                 }
                             }
@@ -365,6 +416,27 @@ impl Drop for VideoEncoder {
         self.jobs.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+    }
+}
+
+/// A new encoder for one that keeps failing; `software` skips the hardware one.
+fn rebuild(settings: &VideoSettings, software: bool) -> Option<mf::VideoEncoder> {
+    let mut settings = settings.clone();
+    settings.hardware &= !software;
+    match mf::VideoEncoder::with_gpu(&settings, platform::d3d::shared()) {
+        Ok(encoder) => {
+            let kind = if encoder.hardware() {
+                "hardware"
+            } else {
+                "software"
+            };
+            log::warn!("Video encoder rebuilt ({kind})");
+            Some(encoder)
+        }
+        Err(e) => {
+            log::warn!("Could not rebuild the video encoder: {e}");
+            None
         }
     }
 }
@@ -718,6 +790,34 @@ mod tests {
     use super::*;
     use crate::engine::sys::ColorMatrix;
     use platform::cv::{PixelBufferMut, formats::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange};
+
+    /// Failures in a row until the next rebuild, and whether it is software.
+    fn next_rebuild(recovery: &mut Recovery) -> (u32, bool) {
+        let mut failures = 1;
+        while !recovery.failed() {
+            failures += 1;
+        }
+        (failures, recovery.software())
+    }
+
+    #[test]
+    fn a_failing_encoder_is_rebuilt_then_falls_back_to_software() {
+        let mut recovery = Recovery::default();
+        assert_eq!(next_rebuild(&mut recovery), (REBUILD_AFTER, false));
+        assert_eq!(next_rebuild(&mut recovery), (REBUILD_AFTER * 2, true));
+        assert_eq!(next_rebuild(&mut recovery), (REBUILD_AFTER * 4, true));
+    }
+
+    #[test]
+    fn a_frame_that_encodes_forgets_earlier_failures() {
+        let mut recovery = Recovery::default();
+        next_rebuild(&mut recovery);
+        for _ in 1..REBUILD_AFTER {
+            assert!(!recovery.failed());
+        }
+        recovery.succeeded();
+        assert_eq!(next_rebuild(&mut recovery), (REBUILD_AFTER, false));
+    }
 
     #[test]
     fn annex_b_becomes_avcc_with_a_decoder_record() {

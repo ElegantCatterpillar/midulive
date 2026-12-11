@@ -6,13 +6,23 @@ use crate::cv::{PixelBuffer, Plane};
 use crate::d3d::{Gpu, Targets};
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{E_FAIL, ERROR_TIMEOUT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Variant::VARIANT;
-use windows::core::{GUID, Interface};
+use windows::core::{GUID, HRESULT, Interface};
 
 pub type Error = windows::core::Error;
+
+/// How long a hardware encoder may take to ask for the next frame. A healthy
+/// one answers within a few milliseconds; past this it is stuck.
+const FRAME_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long it may take to return everything it holds at the end.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+/// Pause between looks at an empty event queue.
+const POLL_INTERVAL: Duration = Duration::from_micros(250);
 
 /// Starts Media Foundation once and keeps a multithreaded apartment alive for
 /// the whole process, so encoders can be called from any thread.
@@ -171,8 +181,9 @@ impl Transform {
     /// Waits until an asynchronous transform asks for input, handling its output meanwhile.
     fn wait_for_room(&mut self, out: &mut Vec<Encoded>) -> Result<(), Error> {
         if let Some(events) = self.events.clone() {
+            let deadline = Instant::now() + FRAME_TIMEOUT;
             while self.wanted == 0 {
-                self.next_event(&events, true, out)?;
+                self.next_event(&events, Some(deadline), out)?;
             }
         }
         Ok(())
@@ -181,8 +192,9 @@ impl Transform {
     /// Feeds one sample, first draining output if the transform is full.
     fn push(&mut self, sample: &IMFSample, out: &mut Vec<Encoded>) -> Result<(), Error> {
         if let Some(events) = self.events.clone() {
+            let deadline = Instant::now() + FRAME_TIMEOUT;
             while self.wanted == 0 {
-                self.next_event(&events, true, out)?;
+                self.next_event(&events, Some(deadline), out)?;
             }
             // SAFETY: valid transform and sample; the transform asked for input.
             unsafe { self.mft.ProcessInput(0, sample, 0) }?;
@@ -203,33 +215,41 @@ impl Transform {
     /// Takes every output the transform has ready.
     fn pull(&mut self, out: &mut Vec<Encoded>) -> Result<(), Error> {
         if let Some(events) = self.events.clone() {
-            while self.next_event(&events, false, out)? != Event::None {}
+            while self.next_event(&events, None, out)? != Event::None {}
             return Ok(());
         }
         while self.output(out)? {}
         Ok(())
     }
 
-    /// Handles one event of an asynchronous transform, waiting for it when `wait`.
+    /// Handles one event of an asynchronous transform. With a `deadline` it
+    /// waits for one until then; without, it returns `Event::None` at once.
+    /// An error event, or one with a failed status, is an error.
     fn next_event(
         &mut self,
         events: &IMFMediaEventGenerator,
-        wait: bool,
+        deadline: Option<Instant>,
         out: &mut Vec<Encoded>,
     ) -> Result<Event, Error> {
-        let flags = if wait {
-            MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)
-        } else {
-            MF_EVENT_FLAG_NO_WAIT
-        };
-        // SAFETY: valid event generator.
-        let event = match unsafe { events.GetEvent(flags) } {
-            Ok(event) => event,
-            Err(e) if !wait && e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(Event::None),
-            Err(e) => return Err(e),
+        // Never a blocking `GetEvent`: a stuck driver would hold the thread
+        // (and whoever joins it on stop) forever.
+        let event = poll_until(deadline, || {
+            // SAFETY: valid event generator.
+            match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                Ok(event) => Ok(Some(event)),
+                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => Ok(None),
+                Err(e) => Err(e),
+            }
+        })?;
+        let Some(event) = event else {
+            return Ok(Event::None);
         };
         // SAFETY: valid event.
-        let kind = unsafe { event.GetType() }? as i32;
+        let (kind, status) = unsafe { (event.GetType()?, event.GetStatus()?) };
+        if let Some(e) = event_failure(kind, status) {
+            return Err(e);
+        }
+        let kind = kind as i32;
         if kind == METransformNeedInput.0 {
             self.wanted += 1;
         } else if kind == METransformHaveOutput.0 {
@@ -284,7 +304,8 @@ impl Transform {
         self.message(MFT_MESSAGE_NOTIFY_END_OF_STREAM)?;
         self.message(MFT_MESSAGE_COMMAND_DRAIN)?;
         if let Some(events) = self.events.clone() {
-            while self.next_event(&events, true, out)? != Event::Drained {}
+            let deadline = Instant::now() + DRAIN_TIMEOUT;
+            while self.next_event(&events, Some(deadline), out)? != Event::Drained {}
             return Ok(());
         }
         self.pull(out)
@@ -293,6 +314,38 @@ impl Transform {
     fn flush(&self) {
         let _ = self.message(MFT_MESSAGE_COMMAND_FLUSH);
     }
+}
+
+/// Calls `poll` until it returns something. Without a `deadline` it calls it
+/// once; with one, it keeps trying until then and fails with a timeout.
+fn poll_until<T>(
+    deadline: Option<Instant>,
+    mut poll: impl FnMut() -> Result<Option<T>, Error>,
+) -> Result<Option<T>, Error> {
+    loop {
+        if let Some(found) = poll()? {
+            return Ok(Some(found));
+        }
+        match deadline {
+            None => return Ok(None),
+            Some(deadline) if Instant::now() >= deadline => {
+                return Err(Error::from_hresult(ERROR_TIMEOUT.to_hresult()));
+            }
+            Some(_) => std::thread::sleep(POLL_INTERVAL),
+        }
+    }
+}
+
+/// The error an event carries: `MEError`, or any event whose status failed.
+fn event_failure(kind: u32, status: HRESULT) -> Option<Error> {
+    if kind == MEError.0 as u32 {
+        return Some(Error::from_hresult(if status.is_err() {
+            status
+        } else {
+            E_FAIL
+        }));
+    }
+    status.is_err().then(|| Error::from_hresult(status))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -841,6 +894,56 @@ mod tests {
     use crate::cv::{
         ColorMatrix, PixelBufferMut, formats::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     };
+    use windows::Win32::Foundation::{E_UNEXPECTED, S_OK};
+
+    #[test]
+    fn waiting_for_an_event_gives_up_at_the_deadline() {
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(20);
+        let waited = poll_until(Some(deadline), || Ok(None::<u32>));
+        let error = waited.expect_err("a transform that never answers must time out");
+        assert_eq!(error.code(), ERROR_TIMEOUT.to_hresult());
+        assert!(started.elapsed() >= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn waiting_for_an_event_returns_it_when_it_comes() {
+        let mut polls = 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let waited = poll_until(Some(deadline), || {
+            polls += 1;
+            Ok((polls == 3).then_some(7u32))
+        });
+        assert_eq!(waited.unwrap(), Some(7));
+        assert_eq!(polls, 3);
+    }
+
+    #[test]
+    fn without_a_deadline_an_empty_queue_returns_at_once() {
+        let mut polls = 0;
+        let waited = poll_until(None, || {
+            polls += 1;
+            Ok(None::<u32>)
+        });
+        assert_eq!(waited.unwrap(), None);
+        assert_eq!(polls, 1);
+    }
+
+    #[test]
+    fn error_events_and_failed_statuses_stop_the_encoder() {
+        let error = MEError.0 as u32;
+        let input = METransformNeedInput.0 as u32;
+        assert_eq!(event_failure(error, S_OK).map(|e| e.code()), Some(E_FAIL));
+        assert_eq!(
+            event_failure(error, MF_E_HW_MFT_FAILED_START_STREAMING).map(|e| e.code()),
+            Some(MF_E_HW_MFT_FAILED_START_STREAMING)
+        );
+        assert_eq!(
+            event_failure(input, E_UNEXPECTED).map(|e| e.code()),
+            Some(E_UNEXPECTED)
+        );
+        assert!(event_failure(input, S_OK).is_none());
+    }
 
     fn settings(hevc: bool, hardware: bool) -> VideoSettings {
         VideoSettings {
