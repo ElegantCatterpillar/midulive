@@ -5,6 +5,7 @@
 //! [--chat MS] añade la fuente «Chat» con un mensaje cada MS milisegundos (0 = sin mensajes).
 //! [--browser URL] [--effects] [--remove-bg] [--vertical] [--transition] [--snapshot RUTA.png]
 //! [--show-notifications] captura la pantalla sin ocultar los avisos de macOS.
+//! [--no-record] solo emite, sin grabar. [--no-preview] no dibuja el preview (para medir consumo).
 
 use crate::config::{Config, Destination, EncoderKind, Platform, Scene, Source, SourceKind};
 use crate::engine::Engine;
@@ -237,18 +238,26 @@ pub fn run(args: &[String]) -> i32 {
         }
     });
 
-    // Con el preview ya a la vista, como en la app.
-    engine.preview_seen();
+    // Con el preview ya a la vista, como en la app (salvo con --no-preview).
+    let preview = !args.iter().any(|a| a == "--no-preview");
+    if preview {
+        engine.preview_seen();
+    }
     std::thread::sleep(Duration::from_millis(300));
     if chat_ms.is_some() && let Some(path) = value_of("--snapshot") {
         save_png(engine.preview_frame(preview_canvas), &path.replace(".png", "-antes.png"));
     }
-    let path = match engine.start_record(&config) {
-        Ok(path) => path,
-        Err(e) => {
-            eprintln!("FALLO start_record: {e:#}");
-            return 1;
+    let record = !args.iter().any(|a| a == "--no-record");
+    let path = if record {
+        match engine.start_record(&config) {
+            Ok(path) => Some(path),
+            Err(e) => {
+                eprintln!("FALLO start_record: {e:#}");
+                return 1;
+            }
         }
+    } else {
+        None
     };
     // --late-vertical: el destino vertical se suma a un tercio de la prueba y se
     // quita a dos tercios, con la emisión en marcha (como el interruptor de la app).
@@ -269,7 +278,9 @@ pub fn run(args: &[String]) -> i32 {
     for i in 0..secs {
         for _ in 0..10 {
             // Mantiene vivo el preview (en la app lo marca la ventana al pintarse).
-            engine.preview_seen();
+            if preview {
+                engine.preview_seen();
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
         // Como la interfaz cada segundo: reabre cámaras y micro caídos o colgados.
@@ -348,14 +359,18 @@ pub fn run(args: &[String]) -> i32 {
         save_png(engine.preview_frame(preview_canvas), path);
     }
     engine.stop_stream();
-    engine.stop_record();
+    if record {
+        engine.stop_record();
+    }
     engine.wait_for_outputs();
     let s = engine.stats();
     if let Some(err) = s.record_error {
         eprintln!("FALLO grabación: {err}");
         return 1;
     }
-    println!("ARCHIVO {}", path.display());
+    if let Some(path) = path {
+        println!("ARCHIVO {}", path.display());
+    }
     0
 }
 
