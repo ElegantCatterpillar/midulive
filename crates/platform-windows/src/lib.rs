@@ -8,6 +8,7 @@ pub mod aac;
 pub mod camera;
 pub mod capture;
 pub mod cg;
+pub mod crash;
 pub mod cv;
 pub mod d3d;
 pub mod fs;

@@ -56,6 +56,12 @@ fn main() {
         platform::process::attach_parent_console();
     }
     logging::init();
+    // A panic is logged by the hook; a native crash (access violation in a
+    // driver or COM call) leaves a minidump next to the log instead.
+    #[cfg(windows)]
+    if let Some(dir) = logging::path().and_then(std::path::Path::parent) {
+        platform::crash::write_crash_dumps(dir, logging::flush);
+    }
     log::info!(
         "Midulive {} · {} {} · {}",
         env!("CARGO_PKG_VERSION"),
