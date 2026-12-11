@@ -120,6 +120,8 @@ impl Drop for ChatHandle {
 struct Waker(Option<UnixStream>);
 
 impl Waker {
+    // Windows has no socketpair: the chat thread polls instead of waking.
+    #[cfg_attr(windows, allow(dead_code))]
     fn drain(&self) {
         let mut buf = [0u8; 64];
         while let Some(mut stream) = self.0.as_ref()

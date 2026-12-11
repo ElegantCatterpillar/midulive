@@ -9,6 +9,8 @@ pub mod core;
 pub mod devices;
 pub mod enhanced;
 pub mod flv;
+// The Metal renderer and the thermal states only exist on macOS.
+#[cfg_attr(windows, allow(dead_code))]
 pub mod gpu;
 #[cfg_attr(windows, path = "windows/media.rs")]
 pub mod media;

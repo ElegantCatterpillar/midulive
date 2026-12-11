@@ -5,8 +5,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use windows::Win32::System::Performance::{
-    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW, PdhCollectQueryData,
-    PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW, PdhCloseQuery,
+    PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -22,7 +22,9 @@ struct Engines {
 // SAFETY: PDH handles are plain handles; access is serialized by the mutex.
 unsafe impl Send for Engines {}
 
-static ENGINES: Mutex<Option<Engines>> = Mutex::new(None);
+/// `None` until the first read; `Some(None)` once the counters turned out unavailable,
+/// so later reads don't open a query again.
+static ENGINES: Mutex<Option<Option<Engines>>> = Mutex::new(None);
 
 impl Engines {
     fn open() -> Option<Self> {
@@ -34,6 +36,7 @@ impl Engines {
             }
             // The English path works on any system language.
             if PdhAddEnglishCounterW(query, w!(r"\GPU Engine(*)\Utilization Percentage"), 0, &mut counter) != 0 {
+                PdhCloseQuery(query);
                 return None;
             }
             PdhCollectQueryData(query);
@@ -72,6 +75,13 @@ impl Engines {
     }
 }
 
+impl Drop for Engines {
+    fn drop(&mut self) {
+        // Closing the query also removes its counter.
+        unsafe { PdhCloseQuery(self.query) };
+    }
+}
+
 /// Busiest engine, like Task Manager: instances are per process and engine
 /// (`pid_<n>_luid_<adapter>_phys_<n>_eng_<n>_engtype_<kind>`), so each engine
 /// adds up its processes.
@@ -89,10 +99,7 @@ fn busiest_engine(instances: &[(String, f64)]) -> Option<f32> {
 /// are not available (no WDDM 2 driver).
 pub fn accelerator_utilization(_registry_id: Option<u64>) -> Option<f32> {
     let mut engines = ENGINES.lock().unwrap_or_else(|e| e.into_inner());
-    if engines.is_none() {
-        *engines = Engines::open();
-    }
-    let instances = engines.as_ref()?.sample()?;
+    let instances = engines.get_or_insert_with(Engines::open).as_ref()?.sample()?;
     busiest_engine(&instances)
 }
 
