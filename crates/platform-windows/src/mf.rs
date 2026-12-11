@@ -533,6 +533,7 @@ impl VideoEncoder {
             output.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             output.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             output.SetUINT32(&MF_MT_MPEG2_PROFILE, s.profile)?;
+            set_bt709(&output)?;
             mft.SetOutputType(0, &output, 0)?;
 
             let input = MFCreateMediaType()?;
@@ -543,6 +544,7 @@ impl VideoEncoder {
             input.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             input.SetUINT32(&MF_MT_DEFAULT_STRIDE, s.width)?;
+            set_bt709(&input)?;
             mft.SetInputType(0, &input, 0)?;
         }
         let mut transform = Transform::new(mft);
@@ -818,6 +820,21 @@ impl AacTransform {
     }
 }
 
+/// Marks a video type as BT.709 limited range, the way the compositor writes
+/// program frames, so players decode the colours it meant.
+///
+/// # Safety
+/// `kind` must be a live media type.
+unsafe fn set_bt709(kind: &IMFMediaType) -> Result<(), Error> {
+    unsafe {
+        kind.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+        kind.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+        kind.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+        kind.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -881,6 +898,121 @@ mod tests {
         let (hardware, out) = encode_ten(false, false).expect("software H.264 ships with Windows");
         assert!(!hardware);
         assert_keyframe_first(&out);
+    }
+
+    /// Reads H.264 SPS bits after removing emulation prevention bytes.
+    struct Bits {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl Bits {
+        fn new(nal: &[u8]) -> Self {
+            let mut data = Vec::with_capacity(nal.len());
+            for &b in nal {
+                if b == 3 && data.ends_with(&[0, 0]) {
+                    continue;
+                }
+                data.push(b);
+            }
+            Self { data, pos: 0 }
+        }
+
+        fn u(&mut self, n: usize) -> u32 {
+            let mut v = 0;
+            for _ in 0..n {
+                let bit = (self.data[self.pos / 8] >> (7 - self.pos % 8)) & 1;
+                v = (v << 1) | u32::from(bit);
+                self.pos += 1;
+            }
+            v
+        }
+
+        fn ue(&mut self) -> u32 {
+            let mut zeros = 0;
+            while self.u(1) == 0 {
+                zeros += 1;
+            }
+            (1 << zeros) - 1 + self.u(zeros)
+        }
+    }
+
+    /// The H.264 SPS VUI colour fields: (full range, primaries, transfer, matrix).
+    fn h264_colour(stream: &[u8]) -> Option<(u32, u32, u32, u32)> {
+        let start = stream
+            .windows(4)
+            .position(|w| w[..3] == [0, 0, 1] && w[3] & 0x1f == 7)?;
+        let mut b = Bits::new(&stream[start + 4..]);
+        let profile = b.u(8);
+        b.u(16); // constraint flags and level
+        b.ue(); // seq_parameter_set_id
+        if matches!(
+            profile,
+            100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+        ) {
+            if b.ue() == 3 {
+                b.u(1);
+            }
+            b.ue();
+            b.ue();
+            b.u(1);
+            assert_eq!(b.u(1), 0, "no scaling matrices expected");
+        }
+        b.ue(); // log2_max_frame_num_minus4
+        match b.ue() {
+            0 => {
+                b.ue();
+            }
+            1 => {
+                b.u(1);
+                b.ue();
+                b.ue();
+                for _ in 0..b.ue() {
+                    b.ue();
+                }
+            }
+            _ => {}
+        }
+        b.ue(); // max_num_ref_frames
+        b.u(1);
+        b.ue();
+        b.ue();
+        if b.u(1) == 0 {
+            b.u(1);
+        }
+        b.u(1);
+        if b.u(1) == 1 {
+            for _ in 0..4 {
+                b.ue();
+            }
+        }
+        if b.u(1) == 0 {
+            return None; // no VUI
+        }
+        if b.u(1) == 1 && b.u(8) == 255 {
+            b.u(32);
+        }
+        if b.u(1) == 1 {
+            b.u(1);
+        }
+        if b.u(1) == 0 {
+            return None; // no video signal type
+        }
+        b.u(3);
+        let full = b.u(1);
+        if b.u(1) == 0 {
+            return None; // no colour description
+        }
+        Some((full, b.u(8), b.u(8), b.u(8)))
+    }
+
+    /// The software encoder that ships with Windows ignores these attributes,
+    /// so only hardware streams carry them.
+    #[test]
+    fn hardware_h264_streams_say_they_are_bt709_limited_range() {
+        if let Some((_, out)) = encode_ten(false, true) {
+            assert_eq!(h264_colour(&out[0].data), Some((0, 1, 1, 1)));
+        }
     }
 
     #[test]
