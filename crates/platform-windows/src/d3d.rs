@@ -688,6 +688,16 @@ impl Gpu {
         &self.device
     }
 
+    /// The adapter's LUID packed as high << 32 | low, the way Media Foundation
+    /// reports a hardware transform's adapter.
+    pub fn adapter(&self) -> Option<u64> {
+        let dxgi: windows::Win32::Graphics::Dxgi::IDXGIDevice = self.device.cast().ok()?;
+        // SAFETY: plain queries on a live device.
+        let desc = unsafe { dxgi.GetAdapter().and_then(|a| a.GetDesc()) }.ok()?;
+        let luid = desc.AdapterLuid;
+        Some((u64::from(luid.HighPart as u32) << 32) | u64::from(luid.LowPart))
+    }
+
     /// Whether `render_frame` can keep outputs on the GPU.
     pub fn nv12_frames(&self) -> bool {
         self.nv12

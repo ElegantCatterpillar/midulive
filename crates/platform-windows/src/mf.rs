@@ -52,53 +52,97 @@ pub(crate) fn startup() -> Result<(), Error> {
         .clone()
 }
 
+fn type_info(major: GUID, subtype: GUID) -> MFT_REGISTER_TYPE_INFO {
+    MFT_REGISTER_TYPE_INFO {
+        guidMajorType: major,
+        guidSubtype: subtype,
+    }
+}
+
+fn enum_flags(hardware: bool) -> MFT_ENUM_FLAG {
+    if hardware {
+        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER
+    } else {
+        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER
+    }
+}
+
+/// Transforms that convert `input` into `output`, best first. With `adapter`
+/// (a LUID packed as `Gpu::adapter` does), only those that run on that adapter.
+fn enumerate(
+    category: GUID,
+    flags: MFT_ENUM_FLAG,
+    input: &MFT_REGISTER_TYPE_INFO,
+    output: &MFT_REGISTER_TYPE_INFO,
+    adapter: Option<u64>,
+) -> Result<Vec<IMFActivate>, Error> {
+    let attributes = match adapter {
+        Some(luid) => {
+            let mut attributes = None;
+            // SAFETY: valid out pointer; the blob is the LUID struct's bytes.
+            unsafe {
+                MFCreateAttributes(&mut attributes, 1)?;
+                let attributes = attributes.as_ref().ok_or_else(invalid)?;
+                attributes.SetBlob(&MFT_ENUM_ADAPTER_LUID, &luid.to_le_bytes())?;
+            }
+            attributes
+        }
+        None => None,
+    };
+    let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0u32;
+    // SAFETY: valid pointers; on success we own `count` activation objects.
+    unsafe {
+        MFTEnum2(
+            category,
+            flags,
+            Some(input),
+            Some(output),
+            attributes.as_ref(),
+            &mut list,
+            &mut count,
+        )
+    }?;
+    let mut found = Vec::new();
+    if !list.is_null() {
+        // SAFETY: MFTEnum2 returned an array of `count` entries.
+        let activates = unsafe { std::slice::from_raw_parts_mut(list, count as usize) };
+        found.extend(activates.iter_mut().filter_map(Option::take));
+        // SAFETY: the array was allocated by MFTEnum2; its entries were moved out above.
+        unsafe { CoTaskMemFree(Some(list as *const _)) };
+    }
+    Ok(found)
+}
+
 /// First transform that converts `input` into `output`: a hardware one
 /// (unlocked for asynchronous use) when `hardware`, else a synchronous one.
+/// A hardware one on `adapter` is tried first, so on a PC with two GPUs the
+/// encoder runs where the frames are drawn and they are not copied across.
 fn find_transform(
     category: GUID,
     major: GUID,
     input: GUID,
     output: GUID,
     hardware: bool,
+    adapter: Option<u64>,
 ) -> Result<IMFTransform, Error> {
-    let input = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: major,
-        guidSubtype: input,
-    };
-    let output = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: major,
-        guidSubtype: output,
-    };
-    let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
-    let mut count = 0u32;
-    let flags = if hardware {
-        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER
-    } else {
-        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER
-    };
-    // SAFETY: valid pointers; on success we own `count` activation objects.
-    unsafe {
-        MFTEnumEx(
-            category,
-            flags,
-            Some(&input),
-            Some(&output),
-            &mut list,
-            &mut count,
-        )
-    }?;
-    let mut result = Err(Error::from_hresult(MF_E_TOPO_CODEC_NOT_FOUND));
-    if !list.is_null() {
-        // SAFETY: MFTEnumEx returned an array of `count` entries.
-        let activates = unsafe { std::slice::from_raw_parts_mut(list, count as usize) };
-        for activate in activates.iter_mut().filter_map(Option::take) {
-            if result.is_err() {
-                // SAFETY: valid activation object.
-                result = unsafe { activate.ActivateObject::<IMFTransform>() };
-            }
+    let (input, output) = (type_info(major, input), type_info(major, output));
+    let flags = enum_flags(hardware);
+    let mut candidates = match adapter.filter(|_| hardware) {
+        // An adapter filter Windows does not support only loses the preference.
+        Some(adapter) => {
+            enumerate(category, flags, &input, &output, Some(adapter)).unwrap_or_default()
         }
-        // SAFETY: the array was allocated by MFTEnumEx; its entries were released above.
-        unsafe { CoTaskMemFree(Some(list as *const _)) };
+        None => Vec::new(),
+    };
+    candidates.extend(enumerate(category, flags, &input, &output, None)?);
+    let mut result = Err(Error::from_hresult(MF_E_TOPO_CODEC_NOT_FOUND));
+    for activate in candidates {
+        // SAFETY: valid activation object.
+        result = unsafe { activate.ActivateObject::<IMFTransform>() };
+        if result.is_ok() {
+            break;
+        }
     }
     let mft = result?;
     if hardware {
@@ -522,6 +566,7 @@ impl VideoEncoder {
             MFVideoFormat_NV12,
             format,
             hardware,
+            gpu.as_ref().and_then(|gpu| gpu.adapter()),
         )?;
         // The device goes in before the media types, which may depend on it.
         let d3d = gpu.map(|gpu| Self::share_device(&mft, gpu)).transpose()?;
@@ -803,6 +848,7 @@ impl AacTransform {
             MFAudioFormat_PCM,
             MFAudioFormat_AAC,
             false,
+            None,
         )?;
         let bytes_per_second = [12_000u32, 16_000, 20_000, 24_000]
             .into_iter()
@@ -1137,6 +1183,38 @@ mod tests {
         if let Some((_, out)) = encode_ten(false, true) {
             assert_eq!(h264_colour(&out[0].data), Some((0, 1, 1, 1)));
         }
+    }
+
+    /// On a PC with two GPUs the encoder must be the one on the adapter that
+    /// draws the frames; the filter must also leave out other adapters.
+    #[test]
+    fn hardware_encoders_are_found_on_the_adapter_the_gpu_uses() {
+        startup().unwrap();
+        let (input, output) = (
+            type_info(MFMediaType_Video, MFVideoFormat_NV12),
+            type_info(MFMediaType_Video, MFVideoFormat_H264),
+        );
+        let find = |adapter| {
+            enumerate(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                enum_flags(true),
+                &input,
+                &output,
+                adapter,
+            )
+        };
+        let Some(adapter) = crate::d3d::shared().and_then(|gpu| gpu.adapter()) else {
+            return;
+        };
+        if find(None).unwrap().is_empty() {
+            return; // no hardware encoder on this machine
+        }
+        assert!(!find(Some(adapter)).unwrap().is_empty());
+        assert!(
+            find(Some(adapter ^ 0x5A5A_0000_0000))
+                .unwrap_or_default()
+                .is_empty()
+        );
     }
 
     #[test]
