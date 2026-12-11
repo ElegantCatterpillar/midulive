@@ -16,10 +16,11 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_COLOR, COREWEBVIEW2_PROCESS_FAILED_KIND,
     COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
-    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
-    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2CompositionController,
-    ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Controller3,
-    ICoreWebView2Environment, ICoreWebView2Environment3, ICoreWebView2EnvironmentOptions,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE, COREWEBVIEW2_WEB_ERROR_STATUS,
+    COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, CreateCoreWebView2EnvironmentWithOptions,
+    ICoreWebView2, ICoreWebView2CompositionController, ICoreWebView2Controller,
+    ICoreWebView2Controller2, ICoreWebView2Controller3, ICoreWebView2Environment,
+    ICoreWebView2Environment3, ICoreWebView2EnvironmentOptions,
 };
 use webview2_com::{
     CoreWebView2EnvironmentOptions, CreateCoreWebView2CompositionControllerCompletedHandler,
@@ -133,6 +134,9 @@ impl WebPage {
             .map_err(err)?;
         let composition: ICoreWebView2CompositionController =
             wait_for(&rx, deadline)?.map_err(err)?;
+        let controller: ICoreWebView2Controller = composition.cast().map_err(err)?;
+        // Until the page is built, an error must close the browser it started.
+        let mut close = CloseOnError(Some(controller.clone()));
 
         let compositor = Compositor::new().map_err(err)?;
         let visual = compositor.CreateContainerVisual().map_err(err)?;
@@ -144,7 +148,6 @@ impl WebPage {
             .map_err(err)?;
         unsafe { composition.SetRootVisualTarget(&visual) }.map_err(err)?;
 
-        let controller: ICoreWebView2Controller = composition.cast().map_err(err)?;
         let transparent = COREWEBVIEW2_COLOR {
             A: 0,
             R: 0,
@@ -200,10 +203,16 @@ impl WebPage {
         let state = navigation.clone();
         let completed = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
             let mut success = BOOL(0);
+            let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
             if let Some(args) = args {
                 unsafe {
                     let _ = args.IsSuccess(&mut success);
+                    let _ = args.WebErrorStatus(&mut status);
                 }
+            }
+            // A redirect or a newer navigation cancels the current one: not a failure.
+            if !success.as_bool() && status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+                return Ok(());
             }
             state.store(
                 if success.as_bool() { LOADED } else { FAILED },
@@ -218,6 +227,7 @@ impl WebPage {
                 .map_err(err)?;
         }
 
+        close.0 = None;
         Ok(Self {
             window,
             controller,
@@ -269,6 +279,19 @@ impl Drop for WebPage {
         unsafe {
             let _ = self.controller.Close();
             let _ = DestroyWindow(self.window);
+        }
+    }
+}
+
+/// Closes a WebView2 controller when dropped while still armed.
+struct CloseOnError(Option<ICoreWebView2Controller>);
+
+impl Drop for CloseOnError {
+    fn drop(&mut self) {
+        if let Some(controller) = &self.0 {
+            unsafe {
+                let _ = controller.Close();
+            }
         }
     }
 }
