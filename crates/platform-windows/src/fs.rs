@@ -20,10 +20,30 @@ pub fn is_writable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| !m.permissions().readonly())
 }
 
-/// Swaps `a` and `b` in one step. Windows has no atomic swap of two folders, and
-/// the in-app update only runs on macOS, so this always fails.
-pub fn swap(_a: &Path, _b: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+/// Swaps folders `a` and `b`, which have to be on the same volume. Windows has no
+/// atomic swap, so `b` steps aside, `a` takes its place and `b` takes `a`'s; when
+/// a step fails, the earlier ones are undone and both stay where they were. A
+/// folder with a file open in it (a running program, an antivirus scan) can't
+/// move: the caller retries.
+pub fn swap(a: &Path, b: &Path) -> std::io::Result<()> {
+    if a == b {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    let mut aside = b.as_os_str().to_owned();
+    aside.push(format!(".swap-{}", std::process::id()));
+    let aside = std::path::PathBuf::from(aside);
+    std::fs::rename(b, &aside)?;
+    if let Err(error) = std::fs::rename(a, b) {
+        let _ = std::fs::rename(&aside, b);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&aside, a) {
+        if std::fs::rename(b, a).is_ok() {
+            let _ = std::fs::rename(&aside, b);
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -38,6 +58,60 @@ mod tests {
         let temp = std::env::temp_dir();
         assert!(super::is_writable(&temp));
         assert!(!super::is_writable(&temp.join("midulive-missing-path")));
-        assert!(super::swap(&temp, &temp).is_err());
+    }
+
+    /// A fresh folder with `a/file` holding "new" and `b/file` holding "old".
+    fn two_folders(name: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("midulive-swap-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("file"), "new").unwrap();
+        std::fs::write(b.join("file"), "old").unwrap();
+        (root, a, b)
+    }
+
+    fn entries(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<_> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn swaps_two_folders() {
+        let (root, a, b) = two_folders("ok");
+        super::swap(&a, &b).unwrap();
+        assert_eq!(std::fs::read_to_string(b.join("file")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(a.join("file")).unwrap(), "old");
+        assert_eq!(entries(&root), ["a", "b"], "nothing left aside");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn refuses_to_swap_a_folder_with_itself() {
+        let (root, a, _) = two_folders("same");
+        assert_eq!(super::swap(&a, &a).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read_to_string(a.join("file")).unwrap(), "new");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn leaves_both_folders_in_place_when_the_swap_fails() {
+        let (root, a, b) = two_folders("busy");
+        // An open file inside `a` without delete sharing keeps `a` from moving.
+        let busy = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(0x1 /* FILE_SHARE_READ */).open(a.join("file")).unwrap()
+        };
+        assert!(super::swap(&a, &b).is_err());
+        drop(busy);
+        assert_eq!(std::fs::read_to_string(a.join("file")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(b.join("file")).unwrap(), "old");
+        assert_eq!(entries(&root), ["a", "b"], "nothing left aside");
+        assert!(super::swap(&a, &root.join("missing")).is_err());
+        assert_eq!(entries(&root), ["a", "b"]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

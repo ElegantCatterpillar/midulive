@@ -72,7 +72,7 @@ In PowerShell:
 irm https://raw.githubusercontent.com/midudev/midulive/main/scripts/install.ps1 | iex
 ```
 
-It installs the latest release in your user folder, with no administrator rights, and adds Midulive to the Start menu. Run it again to update. Uninstall it from **Settings → Apps**.
+It installs the latest release in your user folder, with no administrator rights, and adds Midulive to the Start menu. Run it again to update; signed releases also update from the **Update** button, like on macOS. Uninstall it from **Settings → Apps**.
 
 Requires Windows 10 version 2004 or later, 64-bit.
 

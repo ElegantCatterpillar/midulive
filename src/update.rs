@@ -8,6 +8,11 @@
 //! abrir una app descargada). El SHA-256 de la release sólo detecta descargas
 //! corruptas. Como la versión nueva va firmada con la misma identidad, macOS
 //! conserva los permisos de pantalla, cámara, micro y Accesibilidad.
+//!
+//! En Windows se exige lo mismo que en `scripts/install.ps1`: que cada `.exe` y
+//! `.dll` de la versión nueva lleve una firma Authenticode válida del publicador
+//! fijado en [`WINDOWS_PUBLISHER`]. Mientras no lo haya, la app de Windows no se
+//! actualiza sola.
 
 use crate::i18n::tr;
 use crate::twitch::http;
@@ -18,10 +23,28 @@ use std::time::Duration;
 
 /// Repositorio de GitHub del que salen las versiones.
 pub const REPO: &str = "midudev/midulive";
+#[cfg(not(windows))]
 const BUNDLE_ID: &str = "dev.midu.midulive";
 /// Equipo del certificado «Developer ID Application» que firma las versiones.
+#[cfg(not(windows))]
 const TEAM_ID: &str = "P4DNBM9D8V";
+#[cfg(not(windows))]
 const APP_NAME: &str = "Midulive.app";
+/// La carpeta donde `scripts/install.ps1` deja la app.
+#[cfg(windows)]
+const APP_NAME: &str = "Midulive";
+/// El programa dentro de la carpeta de la app de Windows.
+#[cfg(windows)]
+const EXE_NAME: &str = "midulive.exe";
+/// `scripts/install.ps1` lo deja junto al programa: marca la app instalada.
+#[cfg(windows)]
+const UNINSTALLER: &str = "uninstall.ps1";
+/// Sujeto del certificado que firma las versiones de Windows, tal como lo da
+/// `(Get-AuthenticodeSignature midulive.exe).SignerCertificate.Subject`: el mismo
+/// valor que `$publisher` en `scripts/install.ps1`. Vacío mientras no se firmen:
+/// entonces la app de Windows no busca versiones nuevas.
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_PUBLISHER: &str = "";
 /// La app comprimida ocupa unos 10 MB: el límite sólo evita llenar la memoria.
 const MAX_DOWNLOAD: usize = 256 * 1024 * 1024;
 
@@ -128,8 +151,7 @@ struct GitHubAsset {
 
 /// La última versión publicada, si es más nueva que `current`.
 pub fn check(current: &Version) -> Result<Option<Release>> {
-    // Solo se publica la app de macOS: en otros sistemas no hay nada que instalar.
-    if !cfg!(target_os = "macos") {
+    if !updates_itself() {
         return Ok(None);
     }
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
@@ -141,13 +163,29 @@ pub fn check(current: &Version) -> Result<Option<Release>> {
     newer_release(resp.json()?, current)
 }
 
+/// Si esta app sabe instalar versiones nuevas: la de macOS siempre; la de
+/// Windows sólo con un publicador con el que comprobar las firmas.
+#[allow(clippy::const_is_empty)]
+fn updates_itself() -> bool {
+    cfg!(target_os = "macos") || (cfg!(windows) && !WINDOWS_PUBLISHER.is_empty())
+}
+
+/// El zip de la release para este sistema.
+fn zip_name(version: &Version) -> String {
+    if cfg!(windows) {
+        format!("Midulive-{version}-windows-x64.zip")
+    } else {
+        format!("Midulive-{version}-macos-arm64.zip")
+    }
+}
+
 fn newer_release(release: GitHubRelease, current: &Version) -> Result<Option<Release>> {
     let version = Version::parse(&release.tag_name)
         .ok_or_else(|| anyhow!(trf!("Versión no válida: {}", "Invalid version: {}", release.tag_name)))?;
     if release.draft || release.prerelease || version <= *current {
         return Ok(None);
     }
-    let zip_name = format!("Midulive-{version}-macos-arm64.zip");
+    let zip_name = zip_name(&version);
     let asset = |name: &str| release.assets.iter().find(|a| a.name == name).map(|a| a.browser_download_url.clone());
     let missing = || anyhow!(trf!("La versión {version} no trae {zip_name}", "Version {version} has no {zip_name}"));
     Ok(Some(Release {
@@ -226,9 +264,21 @@ pub fn note_sections(notes: &str) -> Vec<(String, Vec<String>)> {
 /// La app que está abierta (`…/Midulive.app`), o `None` si no se ejecuta desde un
 /// bundle (`cargo run`).
 pub fn running_app() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
+    installed_app(&std::env::current_exe().ok()?)
+}
+
+#[cfg(not(windows))]
+fn installed_app(exe: &Path) -> Option<PathBuf> {
     let app = exe.parent()?.parent()?.parent()?;
     (app.extension()? == "app").then(|| app.to_path_buf())
+}
+
+/// En Windows, la carpeta de `midulive.exe` si la instaló `scripts/install.ps1`,
+/// que deja su desinstalador al lado.
+#[cfg(windows)]
+fn installed_app(exe: &Path) -> Option<PathBuf> {
+    let app = exe.parent()?;
+    app.join(UNINSTALLER).is_file().then(|| app.to_path_buf())
 }
 
 /// Por qué no se puede instalar encima de `app`; `None` si se puede. En esos
@@ -295,23 +345,53 @@ pub fn prepare(release: &Release, app: &Path, progress: &mut dyn FnMut(usize, Op
     std::fs::create_dir_all(&stage)?;
     let zip_path = stage.join("Midulive.zip");
     std::fs::write(&zip_path, &zip)?;
+    let new_app = unzip(&zip_path, &stage)?;
+    verify(&new_app, &release.version)?;
+    Ok(new_app)
+}
+
+/// Descomprime la app de `zip_path` dentro de `stage` y dice dónde quedó.
+#[cfg(not(windows))]
+fn unzip(zip_path: &Path, stage: &Path) -> Result<PathBuf> {
     let unzipped = stage.join("app");
-    run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip_path).arg(&unzipped))
+    run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(zip_path).arg(&unzipped))
         .context(tr("No se pudo descomprimir la versión nueva", "Could not unzip the new version"))?;
-    let _ = std::fs::remove_file(&zip_path);
+    let _ = std::fs::remove_file(zip_path);
     let entries: Vec<_> = std::fs::read_dir(&unzipped)?.filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
     ensure!(
         entries == [APP_NAME],
         "{}",
         tr("El zip no contiene sólo Midulive.app", "The zip doesn't contain only Midulive.app")
     );
-    let new_app = unzipped.join(APP_NAME);
-    verify(&new_app, &release.version)?;
+    Ok(unzipped.join(APP_NAME))
+}
+
+/// En Windows el zip trae los archivos de la app sueltos.
+#[cfg(windows)]
+fn unzip(zip_path: &Path, stage: &Path) -> Result<PathBuf> {
+    let new_app = stage.join(APP_NAME);
+    std::fs::create_dir_all(&new_app)?;
+    // El tar de Windows (bsdtar) lee zip y no escribe fuera de la carpeta de destino.
+    run(Command::new(system32("tar.exe")).arg("-xf").arg(zip_path).arg("-C").arg(&new_app))
+        .context(tr("No se pudo descomprimir la versión nueva", "Could not unzip the new version"))?;
+    let _ = std::fs::remove_file(zip_path);
+    ensure!(
+        new_app.join(EXE_NAME).is_file(),
+        "{}",
+        tr("El zip no contiene midulive.exe", "The zip doesn't contain midulive.exe")
+    );
     Ok(new_app)
+}
+
+#[cfg(windows)]
+fn system32(program: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    root.join("System32").join(program)
 }
 
 /// Comprueba que `app` es Midulive `version`, firmada por nuestro equipo y
 /// notarizada por Apple.
+#[cfg(not(windows))]
 fn verify(app: &Path, version: &Version) -> Result<()> {
     let plist = app.join("Contents/Info.plist");
     let found = output(Command::new("/usr/bin/plutil").args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"]).arg(plist))?;
@@ -333,6 +413,88 @@ fn verify(app: &Path, version: &Version) -> Result<()> {
     Ok(())
 }
 
+/// Comprueba que `app` es Midulive `version` y que cada programa que trae va
+/// firmado, con firma válida, por [`WINDOWS_PUBLISHER`].
+#[cfg(windows)]
+fn verify(app: &Path, version: &Version) -> Result<()> {
+    check_signatures(&signature_report(app)?, WINDOWS_PUBLISHER, version)
+}
+
+/// Lo que dice Windows de `app`, comprobado igual que en `scripts/install.ps1`:
+/// una línea `version<TAB>X.Y.Z` con la de `midulive.exe` y una
+/// `file<TAB>nombre<TAB>estado<TAB>sujeto` por cada `.exe` y `.dll`.
+#[cfg(windows)]
+fn signature_report(app: &Path) -> Result<String> {
+    // midulive.exe va aparte para que la lista nunca quede vacía.
+    const SCRIPT: &str = r#"
+        $ErrorActionPreference = 'Stop'
+        [Console]::OutputEncoding = [Text.Encoding]::UTF8
+        $dir = $env:MIDULIVE_VERIFY_DIR
+        $exe = Get-Item -LiteralPath (Join-Path $dir 'midulive.exe')
+        "version`t$($exe.VersionInfo.ProductVersion)"
+        $others = @(Get-ChildItem -LiteralPath $dir -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll' })
+        foreach ($program in @($exe) + $others) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $program.FullName
+            "file`t$($program.Name)`t$($signature.Status)`t$($signature.SignerCertificate.Subject)"
+        }
+    "#;
+    output(
+        Command::new(system32(r"WindowsPowerShell\v1.0\powershell.exe"))
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SCRIPT])
+            .env("MIDULIVE_VERIFY_DIR", app)
+            // Abierta desde PowerShell 7, la app hereda sus rutas de módulos y
+            // Windows PowerShell no puede cargar el que trae Get-AuthenticodeSignature.
+            .env_remove("PSModulePath"),
+    )
+    .context(tr("No se pudo comprobar la firma de la versión nueva", "Could not check the new version's signature"))
+}
+
+/// Acepta el informe de [`signature_report`] sólo si es de `version` y todos los
+/// programas llevan una firma válida de `publisher`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn check_signatures(report: &str, publisher: &str, version: &Version) -> Result<()> {
+    ensure!(
+        !publisher.is_empty(),
+        "{}",
+        tr("No hay publicador con el que comprobar la firma", "There's no publisher to check the signature against")
+    );
+    let mut found = None;
+    let mut programs = 0;
+    for line in report.lines().map(|line| line.trim_end_matches('\r')).filter(|line| !line.is_empty()) {
+        match line.split('\t').collect::<Vec<_>>().as_slice() {
+            ["version", text] => found = Some(text.trim().to_string()),
+            ["file", name, status, subject] => {
+                ensure!(
+                    *status == "Valid" && *subject == publisher,
+                    "{}",
+                    trf!("{} no está firmado por {} ({})", "{} isn't signed by {} ({})", name, publisher, status)
+                );
+                programs += 1;
+            }
+            _ => bail!(
+                "{}",
+                trf!(
+                    "Respuesta inesperada al comprobar la firma: {}",
+                    "Unexpected answer checking the signature: {}",
+                    line
+                )
+            ),
+        }
+    }
+    ensure!(programs > 0, "{}", tr("La versión nueva no trae programas", "The new version has no programs"));
+    let found = found.unwrap_or_default();
+    ensure!(
+        Version::parse(&found).as_ref() == Some(version),
+        "{}",
+        trf!(
+            "La app descargada es la versión {}, no la {version}",
+            "The downloaded app is version {}, not {version}",
+            found
+        )
+    );
+    Ok(())
+}
+
 /// Argumento con el que la app se lanza a sí misma para terminar de instalar.
 pub const FINISH_FLAG: &str = "--finish-update";
 /// Tiempo máximo que se espera a que se cierre la app para instalar.
@@ -344,9 +506,19 @@ const WAIT_FOR_EXIT: Duration = Duration::from_secs(120);
 /// No se cambia la app mientras está abierta: macOS compara su firma con lo que
 /// hay en disco y, si ya no coinciden, le quita los permisos (pantalla, cámara,
 /// micro) sin preguntar.
+///
+/// En Windows la termina una copia del `midulive.exe` nuevo, ya comprobado, que
+/// queda fuera de las dos carpetas: la de un programa abierto no se puede mover.
 pub fn install_when_closed(new_app: &Path, app: &Path) -> Result<()> {
+    #[cfg(not(windows))]
     let exe = std::env::current_exe()?;
-    let mut command = Command::new(exe);
+    #[cfg(windows)]
+    let exe = {
+        let finisher = new_app.with_file_name("midulive-update.exe");
+        std::fs::copy(new_app.join(EXE_NAME), &finisher)?;
+        finisher
+    };
+    let mut command = Command::new(&exe);
     command
         .arg(FINISH_FLAG)
         .arg(std::process::id().to_string())
@@ -358,6 +530,13 @@ pub fn install_when_closed(new_app: &Path, app: &Path) -> Result<()> {
     // Su propio grupo: no le llega lo que se mande al de la app.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    // Sin consola, y fuera de la carpeta de la app (el acceso directo la abre
+    // desde ahí), que si no, no se podría mover.
+    #[cfg(windows)]
+    {
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0000_0008 /* DETACHED_PROCESS */);
+        command.current_dir(exe.parent().unwrap_or(new_app));
+    }
     command
         .spawn()
         .context(tr("No se pudo programar la instalación", "Could not schedule the installation"))?;
@@ -391,11 +570,14 @@ pub fn finish(args: &[String]) -> i32 {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    match ::platform::fs::swap(new_app, app) {
+    match swap_when_free(new_app, app) {
         Ok(()) => {
             log::info!("Versión nueva instalada en {}", app.display());
             // Que Finder y el Dock vean la versión nueva aunque la carpeta conserve su fecha.
+            #[cfg(not(windows))]
             let _ = Command::new("/usr/bin/touch").arg(app).status();
+            #[cfg(windows)]
+            keep_install_record(new_app, app);
         }
         Err(error) => {
             log::error!("No se pudo reemplazar {}: {error}", app.display());
@@ -406,7 +588,56 @@ pub fn finish(args: &[String]) -> i32 {
     }
     // Tras el intercambio, en la carpeta de la actualización queda la versión anterior.
     clean(&stage);
-    // La app se vuelve a abrir con el mismo perfil y la misma carpeta de registro.
+    reopen(app)
+}
+
+/// Intercambia las dos apps. En Windows, el antivirus o el indexador pueden
+/// tener abierto un archivo de la carpeta justo después de cerrarse la app.
+fn swap_when_free(new_app: &Path, app: &Path) -> std::io::Result<()> {
+    let tries = if cfg!(windows) { 20 } else { 1 };
+    let mut result = ::platform::fs::swap(new_app, app);
+    for _ in 1..tries {
+        if result.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        result = ::platform::fs::swap(new_app, app);
+    }
+    result
+}
+
+/// Lo que `scripts/install.ps1` dejó junto a la app y no viene en el zip: el
+/// desinstalador, que tras el intercambio quedó con la versión anterior, y la
+/// versión que enseña Configuración > Aplicaciones.
+#[cfg(windows)]
+fn keep_install_record(previous: &Path, app: &Path) {
+    if let Err(error) = std::fs::copy(previous.join(UNINSTALLER), app.join(UNINSTALLER)) {
+        log::warn!("No se pudo conservar el desinstalador: {error}");
+    }
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Midulive";
+    if run(Command::new(system32("reg.exe")).args(["query", key])).is_ok() {
+        // Este proceso es el programa nuevo.
+        let version = Version::current().to_string();
+        let _ = run(Command::new(system32("reg.exe")).args(["add", key, "/v", "DisplayVersion", "/d", &version, "/f"]));
+    }
+}
+
+/// Abre la app instalada; hereda las variables de entorno de este proceso, así
+/// que conserva el perfil y la carpeta de registro.
+#[cfg(windows)]
+fn reopen(app: &Path) -> i32 {
+    match Command::new(app.join(EXE_NAME)).current_dir(app).spawn() {
+        Ok(_) => 0,
+        Err(error) => {
+            log::error!("No se pudo abrir {}: {error}", app.display());
+            1
+        }
+    }
+}
+
+/// Abre la app con el mismo perfil y la misma carpeta de registro.
+#[cfg(not(windows))]
+fn reopen(app: &Path) -> i32 {
     let mut open = Command::new("/usr/bin/open");
     for key in ["MIDULIVE_CONFIG_DIR", "MIDULIVE_LOG_DIR"] {
         if let Some(value) = std::env::var_os(key) {
@@ -506,11 +737,15 @@ mod tests {
 
     #[test]
     fn picks_newer_releases_with_their_zip() {
-        let zip = ["Midulive-0.4.0-macos-arm64.zip", "Midulive-0.4.0-macos-arm64.zip.sha256"];
+        let name = zip_name(&v("0.4.0"));
+        let sum = format!("{name}.sha256");
+        let zip = [name.as_str(), sum.as_str()];
         let release = newer_release(github("v0.4.0", &zip), &v("0.3.0")).unwrap().unwrap();
         assert_eq!(release.version, v("0.4.0"));
-        assert_eq!(release.zip_url, "https://example.com/Midulive-0.4.0-macos-arm64.zip");
-        assert_eq!(release.sha256_url, "https://example.com/Midulive-0.4.0-macos-arm64.zip.sha256");
+        assert_eq!(release.zip_url, format!("https://example.com/{name}"));
+        assert_eq!(release.sha256_url, format!("https://example.com/{sum}"));
+        let other = ["Midulive-0.4.0-linux-x64.zip", "Midulive-0.4.0-linux-x64.zip.sha256"];
+        assert!(newer_release(github("v0.4.0", &other), &v("0.3.0")).is_err(), "sin el zip de este sistema");
         assert_eq!(release.notes, "## New\n\n- something");
         assert!(newer_release(github("v0.4.0", &zip), &v("0.4.0")).unwrap().is_none(), "la misma");
         assert!(newer_release(github("v0.4.0", &zip), &v("0.5.0")).unwrap().is_none(), "una anterior");
@@ -524,9 +759,10 @@ mod tests {
     fn parses_the_github_answer() {
         let json = r#"{"tag_name":"v0.3.0","html_url":"https://github.com/midudev/midulive/releases/tag/v0.3.0",
             "draft":false,"prerelease":false,"body":null,"assets":[
-            {"name":"Midulive-0.3.0-macos-arm64.zip","browser_download_url":"https://x/z"},
-            {"name":"Midulive-0.3.0-macos-arm64.zip.sha256","browser_download_url":"https://x/s"}]}"#;
-        let release: GitHubRelease = serde_json::from_str(json).unwrap();
+            {"name":"ZIP","browser_download_url":"https://x/z"},
+            {"name":"ZIP.sha256","browser_download_url":"https://x/s"}]}"#;
+        let json = json.replace("ZIP", &zip_name(&v("0.3.0")));
+        let release: GitHubRelease = serde_json::from_str(&json).unwrap();
         assert_eq!(newer_release(release, &v("0.2.0")).unwrap().unwrap().notes, "");
     }
 
@@ -577,6 +813,99 @@ mod tests {
     #[test]
     fn hashes() {
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn accepts_only_programs_signed_by_the_publisher() {
+        let publisher = "CN=Midulive, O=Midulive, C=ES";
+        let report = |lines: &[&str]| lines.join("\r\n") + "\r\n";
+        let good = report(&[
+            "version\t0.5.0",
+            &format!("file\tmidulive.exe\tValid\t{publisher}"),
+            &format!("file\tmidulive.exe\tValid\t{publisher}"),
+        ]);
+        assert!(check_signatures(&good, publisher, &v("0.5.0")).is_ok());
+        assert!(check_signatures(&good, "", &v("0.5.0")).is_err(), "sin publicador no se acepta nada");
+        assert!(check_signatures(&good, "CN=Otro", &v("0.5.0")).is_err(), "de otro publicador");
+        assert!(check_signatures(&good, publisher, &v("0.6.0")).is_err(), "otra versión");
+        let unsigned = report(&["version\t0.5.0", "file\tmidulive.exe\tNotSigned\t"]);
+        assert!(check_signatures(&unsigned, publisher, &v("0.5.0")).is_err(), "sin firmar");
+        let tampered = report(&["version\t0.5.0", &format!("file\tmidulive.exe\tHashMismatch\t{publisher}")]);
+        assert!(check_signatures(&tampered, publisher, &v("0.5.0")).is_err(), "alterado tras firmarlo");
+        let extra_dll = report(&[
+            "version\t0.5.0",
+            &format!("file\tmidulive.exe\tValid\t{publisher}"),
+            "file\tevil.dll\tNotSigned\t",
+        ]);
+        assert!(check_signatures(&extra_dll, publisher, &v("0.5.0")).is_err(), "una DLL sin firmar al lado");
+        assert!(check_signatures("version\t0.5.0\r\n", publisher, &v("0.5.0")).is_err(), "sin programas");
+        let no_version = report(&[&format!("file\tmidulive.exe\tValid\t{publisher}")]);
+        assert!(check_signatures(&no_version, publisher, &v("0.5.0")).is_err(), "sin versión");
+        let garbage = good.clone() + "file\tmidulive.exe\tValid\n";
+        assert!(check_signatures(&garbage, publisher, &v("0.5.0")).is_err(), "líneas que no se entienden");
+    }
+
+    #[cfg(windows)]
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("midulive-update-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_updates_the_app_that_install_ps1_installed() {
+        let app = scratch("installed");
+        let exe = app.join(EXE_NAME);
+        std::fs::write(&exe, "").unwrap();
+        assert_eq!(installed_app(&exe), None, "cargo run o una copia suelta");
+        std::fs::write(app.join(UNINSTALLER), "").unwrap();
+        assert_eq!(installed_app(&exe), Some(app.clone()));
+        assert!(!updates_itself(), "sin publicador fijado no busca versiones");
+        std::fs::remove_dir_all(&app).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reports_an_unsigned_program() {
+        let app = scratch("verify");
+        std::fs::copy(std::env::current_exe().unwrap(), app.join(EXE_NAME)).unwrap();
+        let report = signature_report(&app).unwrap();
+        assert!(report.lines().any(|line| line.starts_with("version\t")), "{report}");
+        assert!(report.lines().any(|line| line.starts_with("file\tmidulive.exe\tNotSigned\t")), "{report}");
+        assert!(check_signatures(&report, "CN=Midulive", &Version::current()).is_err());
+        assert!(verify(&app, &Version::current()).is_err());
+        std::fs::remove_dir_all(&app).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_unzips_the_app_files() {
+        let stage = scratch("unzip");
+        let files = stage.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join(EXE_NAME), "exe").unwrap();
+        std::fs::write(files.join("LICENSE"), "license").unwrap();
+        let zip = stage.join("Midulive.zip");
+        run(Command::new(system32("tar.exe"))
+            .arg("-a")
+            .arg("-cf")
+            .arg(&zip)
+            .arg("-C")
+            .arg(&files)
+            .args([EXE_NAME, "LICENSE"]))
+        .unwrap();
+        let new_app = unzip(&zip, &stage).unwrap();
+        assert_eq!(new_app, stage.join(APP_NAME));
+        assert_eq!(std::fs::read_to_string(new_app.join(EXE_NAME)).unwrap(), "exe");
+        assert!(!zip.exists(), "el zip se borra");
+        std::fs::write(files.join("other.txt"), "x").unwrap();
+        run(Command::new(system32("tar.exe")).arg("-a").arg("-cf").arg(&zip).arg("-C").arg(&files).arg("other.txt"))
+            .unwrap();
+        std::fs::remove_dir_all(&new_app).unwrap();
+        assert!(unzip(&zip, &stage).is_err(), "un zip sin midulive.exe");
+        std::fs::remove_dir_all(&stage).unwrap();
     }
 }
 
