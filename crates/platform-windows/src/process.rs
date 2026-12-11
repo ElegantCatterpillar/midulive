@@ -1,6 +1,7 @@
 //! Process information and thread scheduling.
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, FILETIME, HANDLE, STILL_ACTIVE};
+use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::Power::{
     PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired, PowerRequestSystemRequired, PowerSetRequest,
 };
@@ -14,6 +15,13 @@ use windows::Win32::System::Threading::{
     THREAD_PRIORITY_TIME_CRITICAL,
 };
 use windows::core::PWSTR;
+
+/// Sends the output of a GUI build (no console of its own) to the console of
+/// the process that started it, if it has one. Used by the command line modes.
+pub fn attach_parent_console() {
+    // Fails harmlessly when there is no parent console.
+    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
 
 /// Whether process `pid` is still running (also when it belongs to another user).
 pub fn is_alive(pid: u32) -> bool {

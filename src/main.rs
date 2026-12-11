@@ -7,6 +7,8 @@
 // TODO(windows): remove once the Windows engine stubs are real; until then
 // much of the shared engine has no caller on Windows.
 #![cfg_attr(windows, allow(dead_code))]
+// A release build on Windows opens no console window next to the app.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 // The Windows backend exposes the same `platform::…` API as the macOS crate.
 #[cfg(windows)]
@@ -50,6 +52,11 @@ fn main() {
     #[cfg(target_os = "macos")]
     if std::env::var_os("Malloc").is_none() {
         relaunch_with_env("Malloc", "1");
+    }
+    // The command line modes print to the terminal that started them.
+    #[cfg(windows)]
+    if std::env::args().any(|a| a == "--selftest" || a == "--import-obs") {
+        platform::process::attach_parent_console();
     }
     logging::init();
     log::info!(
