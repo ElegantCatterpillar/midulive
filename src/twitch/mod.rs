@@ -11,7 +11,7 @@ pub mod http;
 /// pero no va en el código: así una copia compilada por otros no se presenta en
 /// Twitch como esta app. Se fija al compilar (`MIDULIVE_TWITCH_CLIENT_ID` en el
 /// entorno o en `.env.local`, ver `build.rs`) o al ejecutar con esa variable.
-pub fn client_id() -> Option<String> {
+pub fn built_in() -> Option<String> {
     // Los tests nunca hablan con Twitch.
     if cfg!(test) {
         return None;
@@ -21,4 +21,19 @@ pub fn client_id() -> Option<String> {
         .or_else(|| option_env!("MIDULIVE_TWITCH_CLIENT_ID").map(str::to_string))
         .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty())
+}
+
+/// El Client ID integrado o, si no hay, el pegado en Ajustes.
+pub fn client_id(saved: &str) -> Option<String> {
+    built_in().or_else(|| Some(saved.trim().to_string()).filter(|id| !id.is_empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn saved_client_id_is_trimmed_and_needed() {
+        assert_eq!(super::client_id(""), None);
+        assert_eq!(super::client_id("   "), None);
+        assert_eq!(super::client_id(" abc "), Some("abc".into()));
+    }
 }

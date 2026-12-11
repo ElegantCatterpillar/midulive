@@ -25,6 +25,8 @@ MIDULIVE_YOUTUBE_CLIENT_SECRET=...
 
 Environment variables with the same names work too, at build time or at run time. If you create `.env.local` after a build, `touch build.rs`.
 
+A build without them asks for them in Settings → Stream: paste the Twitch Client ID or the YouTube OAuth client in the destination's details.
+
 - **Twitch**: register an app at [dev.twitch.tv/console/apps](https://dev.twitch.tv/console/apps) with client type **Public** (`http://localhost` works as redirect URL). Sign-in uses the OAuth device code flow.
 - **YouTube**: create an OAuth client of type **Desktop app** in [Google Cloud Console](https://console.cloud.google.com/apis/credentials), enable **YouTube Data API v3** and add your account as a test user. The secret of a desktop client is not confidential. It can also be set in **Settings → Stream**. The live chat is polled (5 quota units per request, 10,000 a day by default): every 4 s while busy, up to 12 s when quiet.
 

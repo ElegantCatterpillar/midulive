@@ -39,6 +39,8 @@ pub struct SettingsView {
     record_dir: Entity<InputState>,
     /// Cliente OAuth de YouTube: Client ID y secreto.
     youtube_client: [Entity<InputState>; 2],
+    /// Client ID de Twitch.
+    twitch_client: Entity<InputState>,
     /// Idioma de los textos de ejemplo de los campos (se puede cambiar con Ajustes abierto).
     english: bool,
     _subs: Vec<Subscription>,
@@ -291,6 +293,17 @@ impl SettingsView {
             }));
             state
         });
+        let twitch_client =
+            cx.new(|cx| InputState::new(window, cx).default_value(config.twitch_client.clone()).placeholder("Client ID"));
+        subs.push(cx.subscribe(&twitch_client, |this: &mut Self, state, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let value = state.read(cx).value().trim().to_string();
+                this.main.update(cx, |m, cx| {
+                    m.config.twitch_client = value;
+                    m.settings_changed(cx);
+                });
+            }
+        }));
         let mut this = Self {
             main,
             tab: 0,
@@ -300,6 +313,7 @@ impl SettingsView {
             vertical_bitrate,
             record_dir,
             youtube_client,
+            twitch_client,
             english: crate::i18n::is_english(),
             _subs: subs,
         };
@@ -913,6 +927,13 @@ impl SettingsView {
                 .pr_4()
                 .pt_1()
                 .pb_4()
+                .when(linked && twitch.read(cx).asks_client(), |el| {
+                    el.child(labeled(
+                        tr("Client ID de Twitch", "Twitch Client ID"),
+                        div().debug_selector(|| "twitch-client-id".into()).child(Input::new(&self.twitch_client).small()),
+                        cx,
+                    ))
+                })
                 .when(linked, |el| el.child(super::twitch::settings_block(&twitch, &main, cx)))
                 .when(linked_youtube && youtube.read(cx).asks_client(), |el| {
                     let [client_id, secret] = &self.youtube_client;

@@ -866,6 +866,30 @@ fn renders_twitch_enhanced_settings(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn twitch_client_is_set_from_settings(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open_tab(m, 0, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    // Los destinos empiezan plegados: el Client ID está dentro del de Twitch.
+    assert!(cx.debug_bounds("twitch-client-id").is_none());
+    let twitch = main.read_with(&cx, |m, _| m.config.destinations.iter().position(|d| d.platform == Platform::Twitch).unwrap());
+    let row = cx.debug_bounds(format!("settings-dest-{twitch}").leak()).expect("fila de Twitch");
+    cx.simulate_click(row.center(), gpui_kit::Modifiers::default());
+    cx.update(|window, cx| frame(window, cx));
+    let input = cx.debug_bounds("twitch-client-id").expect("campo del Client ID");
+    cx.simulate_click(input.center(), gpui_kit::Modifiers::default());
+    cx.simulate_input(" abc123 ");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.twitch_client, "abc123"));
+    // Con el Client ID ya se puede conectar (y el formulario se vuelve a pintar).
+    cx.update(|window, cx| frame(window, cx));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
 fn youtube_client_is_set_from_settings(cx: &mut TestAppContext) {
     let (handle, main) = open(cx);
     cx.update_window(handle, |_, window, cx| {
