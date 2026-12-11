@@ -19,4 +19,5 @@ pub mod mf;
 pub mod process;
 pub mod text;
 pub mod wasapi;
+pub mod web;
 pub mod wic;

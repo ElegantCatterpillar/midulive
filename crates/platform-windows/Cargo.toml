@@ -13,6 +13,7 @@ name = "platform_windows"
 log = "0.4.35"
 windows-core = "0.62"
 windows-numerics = "0.3"
+webview2-com = "0.39"
 windows = { version = "0.62", features = [
     "Foundation",
     "Graphics",
@@ -51,4 +52,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_System_Performance",
     "Win32_System_SystemInformation",
+    "System",
+    "UI_Composition",
+    "Win32_System_LibraryLoader",
 ] }

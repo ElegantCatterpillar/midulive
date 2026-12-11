@@ -912,7 +912,8 @@ impl BrowserSource {
         if url.is_empty() {
             return None;
         }
-        if url.starts_with('/') || url.starts_with('~') {
+        let drive = matches!(url.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic());
+        if url.starts_with('/') || url.starts_with('~') || drive {
             let path = if let Some(rest) = url.strip_prefix("~/") {
                 dirs::home_dir()?.join(rest).to_string_lossy().to_string()
             } else {
@@ -2491,6 +2492,7 @@ mod canvas_tests {
         assert_eq!(url("/Users/yo/overlay.html"), Some("file:///Users/yo/overlay.html".into()));
         assert!(url("~/overlay.html").unwrap().starts_with("file:///"));
         assert!(!url("~/overlay.html").unwrap().contains('\\'), "las rutas de Windows llevan /");
+        assert_eq!(url(r"C:\Users\yo\overlay.html"), Some("file:///C:/Users/yo/overlay.html".into()));
     }
 
     #[test]

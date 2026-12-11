@@ -298,7 +298,11 @@ impl Session {
         if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
             return Err("Windows.Graphics.Capture is not supported on this system".into());
         }
-        let item = capture_item(target)?;
+        Self::open_item(capture_item(target)?, cursor)
+    }
+
+    /// Captures any item, such as a composition visual of this process.
+    pub(crate) fn open_item(item: GraphicsCaptureItem, cursor: bool) -> Result<Self, String> {
         let (device, gpu) = match d3d::shared() {
             Some(shared) => (shared.device().clone(), Ok((shared, FramePool::default()))),
             None => {

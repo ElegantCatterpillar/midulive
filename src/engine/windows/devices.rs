@@ -257,7 +257,7 @@ fn run(
     }
 }
 
-fn deliver(slot: &FrameSlot, captured: platform::capture::Captured<'_>) {
+pub(super) fn deliver(slot: &FrameSlot, captured: platform::capture::Captured<'_>) {
     let frame = match captured {
         platform::capture::Captured::Gpu(buffer) => {
             slot.schedule(Instant::now(), buffer);
