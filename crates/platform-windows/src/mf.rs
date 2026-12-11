@@ -215,7 +215,9 @@ impl Transform {
     /// Takes every output the transform has ready.
     fn pull(&mut self, out: &mut Vec<Encoded>) -> Result<(), Error> {
         if let Some(events) = self.events.clone() {
-            while self.next_event(&events, None, out)? != Event::None {}
+            // Takes what is ready, but never for longer than a frame's budget.
+            let until = Instant::now() + FRAME_TIMEOUT;
+            while Instant::now() < until && self.next_event(&events, None, out)? != Event::None {}
             return Ok(());
         }
         while self.output(out)? {}
@@ -317,22 +319,23 @@ impl Transform {
 }
 
 /// Calls `poll` until it returns something. Without a `deadline` it calls it
-/// once; with one, it keeps trying until then and fails with a timeout.
+/// once; with one, it keeps trying until then and fails with a timeout, also
+/// when it is called again after the deadline (callers loop over events).
 fn poll_until<T>(
     deadline: Option<Instant>,
     mut poll: impl FnMut() -> Result<Option<T>, Error>,
 ) -> Result<Option<T>, Error> {
     loop {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(Error::from_hresult(ERROR_TIMEOUT.to_hresult()));
+        }
         if let Some(found) = poll()? {
             return Ok(Some(found));
         }
-        match deadline {
-            None => return Ok(None),
-            Some(deadline) if Instant::now() >= deadline => {
-                return Err(Error::from_hresult(ERROR_TIMEOUT.to_hresult()));
-            }
-            Some(_) => std::thread::sleep(POLL_INTERVAL),
+        if deadline.is_none() {
+            return Ok(None);
         }
+        std::thread::sleep(POLL_INTERVAL);
     }
 }
 
@@ -904,6 +907,24 @@ mod tests {
         let error = waited.expect_err("a transform that never answers must time out");
         assert_eq!(error.code(), ERROR_TIMEOUT.to_hresult());
         assert!(started.elapsed() >= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn a_stream_of_events_still_stops_at_the_deadline() {
+        // Events that never let the caller finish (no input asked, no drain)
+        // must not keep it waiting past its deadline.
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let started = Instant::now();
+        let error = loop {
+            match poll_until(Some(deadline), || Ok(Some(()))) {
+                Ok(_) => assert!(
+                    started.elapsed() < Duration::from_secs(1),
+                    "never timed out"
+                ),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(error.code(), ERROR_TIMEOUT.to_hresult());
     }
 
     #[test]
