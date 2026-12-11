@@ -317,10 +317,7 @@ fn run_system_audio(input: Arc<AudioInput>, cancelled: Arc<AtomicBool>) {
     let mut warned = false;
     while !cancelled.load(Ordering::Relaxed) {
         let mut stream = match Stream::system() {
-            Ok(stream) => {
-                warned = false;
-                stream
-            }
+            Ok(stream) => stream,
             Err(e) => {
                 if !warned {
                     log::warn!("System audio could not start, retrying: {e}");
@@ -330,9 +327,29 @@ fn run_system_audio(input: Arc<AudioInput>, cancelled: Arc<AtomicBool>) {
                 continue;
             }
         };
-        if let Err(e) = pump(&mut stream, &input, &cancelled, || {}) {
-            log::warn!("System audio failed, reopening: {e}");
+        let opened = Instant::now();
+        let pumped = pump(&mut stream, &input, &cancelled, || {});
+        if opened.elapsed() >= RETRY_INTERVAL {
+            warned = false; // It worked for a while: warn again next time.
         }
+        if let Err(e) = pumped {
+            if !warned {
+                log::warn!("System audio failed, reopening: {e}");
+                warned = true;
+            }
+            sleep_unless(&cancelled, reopen_delay(opened.elapsed()));
+        }
+    }
+}
+
+/// How long to wait before reopening a stream that failed after running for
+/// `ran`: at once after a long run (the default device changed), but a stream
+/// that keeps failing right away is retried at `RETRY_INTERVAL`.
+fn reopen_delay(ran: Duration) -> Duration {
+    if ran < RETRY_INTERVAL {
+        RETRY_INTERVAL
+    } else {
+        Duration::ZERO
     }
 }
 
@@ -390,6 +407,7 @@ impl AvCapture {
     pub fn camera(
         device_id: &str,
         slot: Arc<FrameSlot>,
+        // Canvas height and frame rate, as on macOS.
         canvas: (u32, u32),
         active: Arc<AtomicBool>,
     ) -> Self {
@@ -404,7 +422,7 @@ impl AvCapture {
         let cancelled = capture.cancelled.clone();
         let spawned = std::thread::Builder::new()
             .name("midulive-camera".into())
-            .spawn(move || run_camera(wanted, canvas.1, slot, active, cancelled));
+            .spawn(move || run_camera(wanted, canvas, slot, active, cancelled));
         if let Err(e) = spawned {
             log::error!("Could not start the camera thread: {e}");
         }
@@ -503,7 +521,7 @@ fn pick_camera(
 /// goes away. Without a consumer it delivers one frame a second.
 fn run_camera(
     wanted: Option<String>,
-    canvas_height: u32,
+    (canvas_height, fps): (u32, u32),
     slot: Arc<FrameSlot>,
     active: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
@@ -516,7 +534,7 @@ fn run_camera(
         let opened = device
             .ok_or_else(|| "no camera connected".to_string())
             .and_then(|device| {
-                platform::camera::Camera::open(&device.id, canvas_height)
+                platform::camera::Camera::open(&device.id, canvas_height, f64::from(fps.max(1)))
                     .map(|camera| (camera, device))
                     .map_err(|e| e.to_string())
             });
@@ -677,6 +695,12 @@ mod tests {
     }
 
     #[test]
+    fn system_audio_backs_off_only_when_it_keeps_failing() {
+        assert_eq!(reopen_delay(Duration::from_millis(5)), RETRY_INTERVAL);
+        assert_eq!(reopen_delay(Duration::from_secs(60)), Duration::ZERO);
+    }
+
+    #[test]
     fn camera_delivers_frames_to_the_slot() {
         let Some(first) = list_cameras().into_iter().next() else {
             return; // No camera on this machine.
@@ -684,7 +708,7 @@ mod tests {
         let slot = Arc::new(FrameSlot::default());
         let active = Arc::new(AtomicBool::new(true));
         // An empty id means the first camera, like on macOS.
-        let capture = AvCapture::camera("", slot.clone(), (1280, 720), active);
+        let capture = AvCapture::camera("", slot.clone(), (720, 30), active);
         assert!(capture.is_camera());
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut frame = None;

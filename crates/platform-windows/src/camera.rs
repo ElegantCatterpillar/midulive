@@ -113,8 +113,8 @@ struct Mode {
 
 /// Picks the format closest to the canvas: the tallest one that fits its
 /// height (or the shortest above it), preferring at least 25 fps, then the
-/// frame rate closest to 30.
-fn best_mode(modes: &[Mode], canvas_height: u32) -> Option<usize> {
+/// frame rate closest to the canvas's.
+fn best_mode(modes: &[Mode], canvas_height: u32, fps: f64) -> Option<usize> {
     let key = |m: &Mode| {
         let fits = m.height <= canvas_height;
         let size = if fits {
@@ -123,7 +123,7 @@ fn best_mode(modes: &[Mode], canvas_height: u32) -> Option<usize> {
             -i64::from(m.height)
         };
         let smooth = m.fps >= 25.0;
-        let rate = -((m.fps - 30.0).abs() * 100.0) as i64;
+        let rate = -((m.fps - fps).abs() * 100.0) as i64;
         (smooth, fits, size, rate)
     };
     (0..modes.len()).max_by_key(|&i| key(&modes[i]))
@@ -135,8 +135,8 @@ fn unpack(value: u64) -> (u32, u32) {
 
 impl Camera {
     /// Opens the camera with `id` at the format that best matches a canvas
-    /// `canvas_height` pixels tall.
-    pub fn open(id: &str, canvas_height: u32) -> Result<Self, Error> {
+    /// `canvas_height` pixels tall running at `fps`.
+    pub fn open(id: &str, canvas_height: u32, fps: f64) -> Result<Self, Error> {
         mf::startup()?;
         let wide: Vec<u16> = id.encode_utf16().chain([0]).collect();
         // SAFETY: Media Foundation calls with valid attribute stores and
@@ -148,7 +148,7 @@ impl Camera {
                 windows::core::PCWSTR(wide.as_ptr()),
             )?;
             let source = MFCreateDeviceSource(&attributes)?;
-            let opened = Self::reader(&source, canvas_height);
+            let opened = Self::reader(&source, canvas_height, fps);
             let (reader, mode) = match opened {
                 Ok(opened) => opened,
                 Err(e) => {
@@ -171,6 +171,7 @@ impl Camera {
     unsafe fn reader(
         source: &IMFMediaSource,
         canvas_height: u32,
+        fps: f64,
     ) -> Result<(IMFSourceReader, Mode), Error> {
         unsafe {
             let mut attributes = None;
@@ -192,7 +193,7 @@ impl Camera {
                 modes.push(Mode { width, height, fps });
                 natives.push(native);
             }
-            let best = best_mode(&modes, canvas_height).ok_or_else(fail)?;
+            let best = best_mode(&modes, canvas_height, fps).ok_or_else(fail)?;
             reader.SetCurrentMediaType(STREAM, None, &natives[best])?;
 
             let output = MFCreateMediaType()?;
@@ -325,13 +326,20 @@ mod tests {
             mode(1280, 720, 60.0),
             mode(3840, 2160, 30.0),
         ];
-        assert_eq!(best_mode(&modes, 1080), Some(2));
+        assert_eq!(best_mode(&modes, 1080, 30.0), Some(2));
     }
 
     #[test]
     fn falls_back_to_the_smallest_mode_above_the_canvas() {
         let modes = [mode(3840, 2160, 30.0), mode(1920, 1080, 30.0)];
-        assert_eq!(best_mode(&modes, 720), Some(1));
+        assert_eq!(best_mode(&modes, 720, 30.0), Some(1));
+    }
+
+    #[test]
+    fn prefers_the_frame_rate_of_the_canvas() {
+        let modes = [mode(1280, 720, 30.0), mode(1280, 720, 60.0)];
+        assert_eq!(best_mode(&modes, 720, 60.0), Some(1));
+        assert_eq!(best_mode(&modes, 720, 30.0), Some(0));
     }
 
     #[test]
@@ -349,7 +357,7 @@ mod tests {
         let Some(device) = cameras().into_iter().next() else {
             return;
         };
-        let mut camera = match Camera::open(&device.id, 720) {
+        let mut camera = match Camera::open(&device.id, 720, 30.0) {
             Ok(camera) => camera,
             // Busy in another app or blocked by privacy settings.
             Err(e) => {
