@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Genera resources/AppIcon.icns: una antena de emisión en pixel-art sobre el mismo
-cuadrado oscuro redondeado que los iconos de midterm y Mini.
+"""Genera resources/AppIcon.icns y resources/AppIcon.ico: una antena de emisión en
+pixel-art sobre el mismo cuadrado oscuro redondeado que los iconos de midterm y Mini.
 
-Requiere Pillow e `iconutil` (macOS).  Uso: ./scripts/make-icon.py [preview.png]
+Requiere Pillow; el .icns, además, `iconutil` (solo en macOS).
+Uso: ./scripts/make-icon.py [preview.png]
 """
 import subprocess
 import sys
@@ -64,6 +65,12 @@ def main() -> None:
     master = draw()
     if len(sys.argv) > 1:  # vista previa: ./scripts/make-icon.py preview.png
         master.save(sys.argv[1])
+        return
+    # Windows: build.rs lo incrusta en el .exe (acceso directo, ventana y barra de tareas).
+    ico = root / "resources" / "AppIcon.ico"
+    master.save(ico, sizes=[(s, s) for s in (16, 20, 24, 32, 40, 48, 64, 128, 256)])
+    print(f"Listo: {ico}")
+    if sys.platform != "darwin":
         return
     with tempfile.TemporaryDirectory() as tmp:
         iconset = Path(tmp) / "AppIcon.iconset"
