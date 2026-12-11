@@ -51,29 +51,37 @@ function Install-Midulive {
         $unpacked = Join-Path $temp 'app'
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpacked)
-        if (-not (Test-Path (Join-Path $unpacked 'midulive.exe'))) { throw 'The package has no midulive.exe.' }
+        $unpackedExe = Join-Path $unpacked 'midulive.exe'
+        if (-not (Test-Path $unpackedExe)) { throw 'The package has no midulive.exe.' }
         if ($publisher) {
-            # Every program file in the package, not just midulive.exe: a DLL next to
-            # it would load into the app too.
-            Get-ChildItem $unpacked -Recurse -File -Include *.exe, *.dll | ForEach-Object {
-                $signature = Get-AuthenticodeSignature $_.FullName
+            # midulive.exe and every other .exe or .dll in the package: a DLL next to
+            # it would load into the app too. The package only ships midulive.exe, so
+            # any other program file has to come from the same publisher. midulive.exe
+            # is named on its own so the check never passes with nothing to check.
+            $programs = @(Get-Item $unpackedExe) + @(Get-ChildItem $unpacked -Recurse -File -Include *.exe, *.dll)
+            foreach ($program in $programs) {
+                $signature = Get-AuthenticodeSignature $program.FullName
                 if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -ne $publisher) {
-                    throw "$($_.Name) is not signed by $publisher ($($signature.Status))."
+                    throw "$($program.Name) is not signed by $publisher ($($signature.Status))."
                 }
             }
         }
         # The previous version moves aside and comes back if the new one can't take its place.
         $previous = Join-Path $temp 'previous'
-        if (Test-Path $dir) { Move-Item $dir $previous }
+        if (Test-Path $dir) { Move-Item $dir $previous -ErrorAction Stop }
         New-Item -ItemType Directory (Split-Path $dir) -Force | Out-Null
-        try { Move-Item $unpacked $dir }
+        try { Move-Item $unpacked $dir -ErrorAction Stop }
         catch {
+            $failure = $_
             if (Test-Path $previous) {
                 # If it can't come back either, the temporary folder keeps it.
-                try { Move-Item $previous $dir }
-                catch { $keep = $true; throw "Midulive could not be updated; the previous version is in $previous." }
+                try { Move-Item $previous $dir -ErrorAction Stop }
+                catch {
+                    $keep = $true
+                    throw "Midulive could not be updated ($($failure.Exception.Message)); the previous version is in $previous."
+                }
             }
-            throw
+            throw $failure
         }
     } finally {
         if (-not $keep) { Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue }

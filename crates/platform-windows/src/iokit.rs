@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::System::Performance::{
     PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW, PdhCloseQuery,
@@ -22,9 +22,18 @@ struct Engines {
 // SAFETY: PDH handles are plain handles; access is serialized by the mutex.
 unsafe impl Send for Engines {}
 
-/// `None` until the first read; `Some(None)` once the counters turned out unavailable,
-/// so later reads don't open a query again.
-static ENGINES: Mutex<Option<Option<Engines>>> = Mutex::new(None);
+/// Whether the counters were opened. An unavailable query is retried after
+/// `RETRY_AFTER`, so a failure at startup doesn't turn the reading off for good,
+/// while a system without the counters doesn't pay for an open on every read.
+enum State {
+    Untried,
+    Unavailable(Instant),
+    Ready(Engines),
+}
+
+const RETRY_AFTER: Duration = Duration::from_secs(30);
+
+static STATE: Mutex<State> = Mutex::new(State::Untried);
 
 impl Engines {
     fn open() -> Option<Self> {
@@ -98,9 +107,17 @@ fn busiest_engine(instances: &[(String, f64)]) -> Option<f32> {
 /// registry id is a macOS concept and is ignored. `None` when the counters
 /// are not available (no WDDM 2 driver).
 pub fn accelerator_utilization(_registry_id: Option<u64>) -> Option<f32> {
-    let mut engines = ENGINES.lock().unwrap_or_else(|e| e.into_inner());
-    let instances = engines.get_or_insert_with(Engines::open).as_ref()?.sample()?;
-    busiest_engine(&instances)
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let open = match &*state {
+        State::Untried => true,
+        State::Unavailable(since) => since.elapsed() >= RETRY_AFTER,
+        State::Ready(_) => false,
+    };
+    if open {
+        *state = Engines::open().map_or_else(|| State::Unavailable(Instant::now()), State::Ready);
+    }
+    let State::Ready(engines) = &*state else { return None };
+    busiest_engine(&engines.sample()?)
 }
 
 #[cfg(test)]
