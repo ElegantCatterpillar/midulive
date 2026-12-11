@@ -375,6 +375,9 @@ fn pump(
         if !stream.connected() {
             return Err("device disconnected".into());
         }
+        if stream.default_moved() {
+            return Err("the default output changed".into());
+        }
     }
     Ok(())
 }

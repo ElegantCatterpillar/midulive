@@ -42,6 +42,8 @@ pub const SYSTEM_ID: &str = "system";
 const BUFFER: Duration = Duration::from_millis(200);
 /// How long process loopback activation may take.
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often a pinned loopback looks for a new default output.
+const DEFAULT_CHECK: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Device {
@@ -90,6 +92,10 @@ pub struct Stream {
     capture: IAudioCaptureClient,
     device: Option<IMMDevice>,
     id: String,
+    /// Captures the output that was the default when it opened, which Windows
+    /// does not follow when the user picks another one.
+    pinned: bool,
+    checked: Instant,
 }
 
 // SAFETY: WASAPI objects are free-threaded in the multithreaded apartment that
@@ -106,14 +112,20 @@ impl Stream {
         };
         let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
         let id = device_id(&device)?;
-        Self::start(client, 0, Some(device), id)
+        Self::start(client, 0, Some(device), id, false)
     }
 
     /// Opens everything the system plays except this process.
     pub fn system() -> Result<Self> {
         join_mta();
         match process_loopback() {
-            Ok(client) => Self::start(client, AUDCLNT_STREAMFLAGS_LOOPBACK, None, SYSTEM_ID.into()),
+            Ok(client) => Self::start(
+                client,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                None,
+                SYSTEM_ID.into(),
+                false,
+            ),
             Err(e) => {
                 log::warn!("Process loopback unavailable ({e}); capturing the whole output");
                 let device = default_device(eRender)?;
@@ -123,6 +135,7 @@ impl Stream {
                     AUDCLNT_STREAMFLAGS_LOOPBACK,
                     Some(device),
                     SYSTEM_ID.into(),
+                    true,
                 )
             }
         }
@@ -133,6 +146,7 @@ impl Stream {
         flags: u32,
         device: Option<IMMDevice>,
         id: String,
+        pinned: bool,
     ) -> Result<Self> {
         let block = (CHANNELS * size_of::<f32>()) as u16;
         let format = WAVEFORMATEX {
@@ -156,6 +170,8 @@ impl Stream {
                 capture,
                 device,
                 id,
+                pinned,
+                checked: Instant::now(),
             })
         }
     }
@@ -168,6 +184,20 @@ impl Stream {
     /// False once the device was unplugged or disabled.
     pub fn connected(&self) -> bool {
         self.device.as_ref().is_none_or(active)
+    }
+
+    /// True once a pinned loopback's output stopped being the default, so the
+    /// stream should be reopened on the new one. Looks at most once a second.
+    pub fn default_moved(&mut self) -> bool {
+        let Some(device) = self.device.as_ref().filter(|_| self.pinned) else {
+            return false;
+        };
+        if self.checked.elapsed() < DEFAULT_CHECK {
+            return false;
+        }
+        self.checked = Instant::now();
+        let default = default_device(eRender).and_then(|d| device_id(&d)).ok();
+        device_id(device).is_ok_and(|opened| moved(&opened, default.as_deref()))
     }
 
     /// Appends every captured frame to `out` and returns when the first one was
@@ -254,6 +284,11 @@ fn default_device(flow: EDataFlow) -> Result<IMMDevice> {
 fn open_device(id: &str) -> Result<IMMDevice> {
     let wide: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
     unsafe { enumerator()?.GetDevice(PCWSTR(wide.as_ptr())) }
+}
+
+/// Whether the output a loopback opened (`opened`) is no longer the default.
+fn moved(opened: &str, default: Option<&str>) -> bool {
+    default.is_some_and(|default| default != opened)
 }
 
 fn active(device: &IMMDevice) -> bool {
@@ -391,6 +426,22 @@ mod tests {
         assert!(stream.connected());
     }
 
+    /// The whole-output loopback stays on the device that was the default when
+    /// it opened, so it must reopen when the user picks another output.
+    #[test]
+    fn a_new_default_output_means_the_loopback_moved() {
+        assert!(moved(
+            "{0.0.0.00000000}.{speakers}",
+            Some("{0.0.0.00000000}.{headset}")
+        ));
+        assert!(!moved(
+            "{0.0.0.00000000}.{speakers}",
+            Some("{0.0.0.00000000}.{speakers}")
+        ));
+        // With no default output there is nothing better to move to.
+        assert!(!moved("{0.0.0.00000000}.{speakers}", None));
+    }
+
     #[test]
     fn system_audio_opens_and_reads() {
         let mut stream = Stream::system().expect("open system audio");
@@ -402,5 +453,6 @@ mod tests {
         }
         assert_eq!(samples.len() % CHANNELS, 0);
         assert!(stream.connected());
+        assert!(!stream.default_moved());
     }
 }
