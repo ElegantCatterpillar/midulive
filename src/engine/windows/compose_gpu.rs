@@ -83,10 +83,21 @@ impl GpuState {
 
         // Upload first, so the quads can borrow every texture at once.
         let mut frames = Vec::new();
+        let mut masks = Vec::with_capacity(drawn.len());
         let mut sources = Vec::with_capacity(drawn.len());
         // A layer that cannot be uploaded fails the whole call, so the CPU
         // path draws the frame instead of publishing it without that layer.
         for &(layer, _) in &drawn {
+            masks.push(match &layer.fx.person {
+                Some(mask) => {
+                    let Some(texture) = self.gpu.upload_frame(mask) else {
+                        log::warn!("Direct3D 11 could not upload a person mask");
+                        return None;
+                    };
+                    Some(texture)
+                }
+                None => None,
+            });
             sources.push(match &layer.content {
                 Content::Color(c) => Some(Source::Color(*c)),
                 Content::Frame(frame) => {
@@ -111,7 +122,7 @@ impl GpuState {
 
         let (sx, sy) = (tw / canvas.0.max(1.0), th / canvas.1.max(1.0));
         let mut quads = Vec::with_capacity(drawn.len() + 1);
-        for (&(layer, mul), source) in drawn.iter().zip(&sources) {
+        for ((&(layer, mul), source), mask) in drawn.iter().zip(&sources).zip(&masks) {
             let Some(source) = source else { continue };
             // Same quantized opacity as the CPU path.
             let alpha = ((layer.opacity * mul).clamp(0.0, 1.0) * 256.0) as u32;
@@ -145,6 +156,7 @@ impl GpuState {
                     scale: (sx, sy),
                     shadow: layer.fx.shadow,
                 }),
+                person: mask.as_ref(),
             });
         }
         if second.is_none() && opacity < 1.0 {
@@ -156,6 +168,7 @@ impl GpuState {
                 region: super::FULL_REGION,
                 opacity: 1.0 - k as f32 / 256.0,
                 shape: None,
+                person: None,
             });
         }
 

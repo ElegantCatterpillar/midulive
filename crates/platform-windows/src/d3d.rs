@@ -38,14 +38,17 @@ cbuffer Params : register(b0) {
     float4 border;   // border rgb
     float4 shadow;   // blur strength
     int4 src;        // kind width height flags
+    int4 person;     // person mask width height
 };
 Texture2D<float4> t0 : register(t0);
 Texture2D<float4> t1 : register(t1);
+Texture2D<float4> t2 : register(t2);
 
 static const int SHAPED = 1;
 static const int SHADOW = 2;
 static const int VIDEO_RANGE = 4;
 static const int BT601 = 8;
+static const int PERSON = 16;
 
 float4 vs_quad(uint id : SV_VertexID) : SV_Position {
     float x = (id & 1) != 0 ? bounds.z : bounds.x;
@@ -97,14 +100,42 @@ float smooth(float e0, float e1, float x) {
     return t * t * (3 - 2 * t);
 }
 
+// Person mask with contrast at the target pixel `c`, moved by `offset` in
+// normalized source coordinates.
+float matte(float2 c, float2 offset) {
+    float2 t = saturate((c - rect.xy) / max(rect.zw, 1e-3));
+    float2 uv = saturate(region.xy + t * (region.zw - region.xy) + offset);
+    int2 i = min(int2(uv * person.xy), person.xy - 1);
+    return smooth(0.3, 0.7, t2.Load(int3(i, 0)).r);
+}
+
 float4 ps_quad(float4 pos : SV_Position) : SV_Target {
     float4 s = fetch(pos.xy);
     float3 rgb = s.rgb;
     float a = s.a;
+    bool person = (src.w & PERSON) != 0;
+    if (person && (src.w & SHADOW) == 0) {
+        float m = matte(pos.xy, 0);
+        rgb *= m;
+        a *= m;
+    }
     if ((src.w & SHAPED) != 0) {
         float d = rounded_box(pos.xy / shape2.zw - shape.xy, shape.zw, shape2.x);
         if ((src.w & SHADOW) != 0) {
-            float cover = (1 - smooth(-shadow.x, shadow.x, d)) * shadow.y;
+            float cover;
+            if (person) {
+                // The person's silhouette, blurred: 3x3 taps `blur` apart.
+                float2 step = shadow.x * shape2.zw / max(rect.zw, 1e-3) * (region.zw - region.xy);
+                float sum = 0;
+                for (int i = -1; i <= 1; i++) {
+                    for (int j = -1; j <= 1; j++) {
+                        sum += matte(pos.xy, float2(i, j) * step);
+                    }
+                }
+                cover = sum / 9 * shadow.y;
+            } else {
+                cover = (1 - smooth(-shadow.x, shadow.x, d)) * shadow.y;
+            }
             rgb *= cover;
             a *= cover;
         } else if (shape2.y > 0) {
@@ -162,6 +193,7 @@ const SHAPED: i32 = 1;
 const SHADOW: i32 = 2;
 const VIDEO_RANGE: i32 = 4;
 const BT601: i32 = 8;
+const PERSON: i32 = 16;
 
 /// Constant buffer of every pass; mirrors `Params` in the shaders.
 #[repr(C)]
@@ -177,6 +209,7 @@ struct Params {
     border: [f32; 4],
     shadow: [f32; 4],
     src: [i32; 4],
+    person: [i32; 4],
 }
 
 /// How long `shared` waits before trying again to create a device.
@@ -374,6 +407,9 @@ pub struct Quad<'a> {
     /// Opacity in 0..=1.
     pub opacity: f32,
     pub shape: Option<Shape>,
+    /// Person mask (one channel) multiplying the source; with a shadow, the
+    /// shadow is the blurred silhouette instead of the box.
+    pub person: Option<&'a Texture>,
 }
 
 /// Render targets of one output size, reused between frames.
@@ -846,6 +882,7 @@ impl Gpu {
             region: [0.0, 0.0, 1.0, 1.0],
             opacity: 1.0,
             shape: None,
+            person: None,
         };
         let video_range = frame.pixel_format() == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         let p = self.lock();
@@ -1278,6 +1315,14 @@ impl Gpu {
                         params.src[3] |= SHADOW;
                     }
                 }
+                match quad.person {
+                    Some(mask) => {
+                        params.person = [mask.width as i32, mask.height as i32, 0, 0];
+                        params.src[3] |= PERSON;
+                        ctx.PSSetShaderResources(2, Some(&[mask.views[0].clone()]));
+                    }
+                    None => ctx.PSSetShaderResources(2, Some(&[None])),
+                }
                 ctx.UpdateSubresource(&p.params, 0, None, (&raw const params).cast(), 0, 0);
                 ctx.Draw(4, 0);
             }
@@ -1305,7 +1350,7 @@ impl Gpu {
                 ctx.Draw(4, 0);
             }
             ctx.OMSetRenderTargets(None, None);
-            ctx.PSSetShaderResources(0, Some(&[None, None]));
+            ctx.PSSetShaderResources(0, Some(&[None, None, None]));
         }
     }
 }
@@ -1347,6 +1392,7 @@ mod tests {
             region: [0.0, 0.0, 1.0, 1.0],
             opacity: 1.0,
             shape: None,
+            person: None,
         };
         let mut targets = None;
         gpu.render(&mut targets, 0x000000, &[quad], &mut out, false, true)
@@ -1473,6 +1519,7 @@ mod tests {
                 region: [0.0, 0.0, 1.0, 1.0],
                 opacity: 1.0,
                 shape: None,
+                person: None,
             };
             let mut out = nv12(6, 4, true);
             gpu.render(&mut None, 0, &[quad], &mut out, false, true)
@@ -1501,6 +1548,7 @@ mod tests {
             region: [0.0, 0.0, 1.0, 1.0],
             opacity: 1.0,
             shape: None,
+            person: None,
         }
     }
 
@@ -1576,6 +1624,7 @@ mod tests {
                 region: [0.0, 0.0, 1.0, 1.0],
                 opacity: 1.0,
                 shape: None,
+                person: None,
             };
             let mut out = nv12(8, 4, true);
             gpu.render(&mut None, 0, &[quad], &mut out, true, false)

@@ -104,11 +104,14 @@ struct Shape {
 }
 
 /// Effects of a layer: clipped to `shape`, or, with `shadow` (blur, alpha),
-/// drawn as the soft shadow of that shape.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// drawn as the soft shadow of that shape. With `person` (a one-channel
+/// mask over the whole frame), only the person is drawn, and the shadow is
+/// the person's blurred silhouette instead of the shape.
+#[derive(Clone, Debug, Default)]
 struct Fx {
     shape: Option<Shape>,
     shadow: Option<(f32, f32)>,
+    person: Option<PixelBuffer>,
 }
 
 const FULL_REGION: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
@@ -344,15 +347,17 @@ impl Compositor {
                 | SourceKind::Window { .. }
                 | SourceKind::Camera { .. }
                 | SourceKind::Video { .. }
-                | SourceKind::Browser(_) => frame_for(index).map(|s| Content::Frame(s.frame)),
+                | SourceKind::Browser(_) => {
+                    frame_for(index).map(|s| (Content::Frame(s.frame), s.person))
+                }
                 SourceKind::Image { path } => {
                     let image = self.file_image(source.id, &source.kind, path);
                     self.seen_loaded_seq = self.cache.borrow().loaded_seq;
-                    image.map(Content::Raster)
+                    image.map(|i| (Content::Raster(i), None))
                 }
                 SourceKind::Text { text, size, rgb } => self
                     .text_card(source.id, text, text_font(*size), *rgb, None)
-                    .map(Content::Raster),
+                    .map(|i| (Content::Raster(i), None)),
                 SourceKind::Countdown(countdown) => {
                     let style = &countdown.style;
                     let text = countdown.display_text(now_ms);
@@ -363,7 +368,7 @@ impl Compositor {
                         style.rgb,
                         backdrop(style),
                     )
-                    .map(Content::Raster)
+                    .map(|i| (Content::Raster(i), None))
                 }
                 SourceKind::Chat(style) => {
                     self.push_chat(&mut layers, source, style);
@@ -383,7 +388,9 @@ impl Compositor {
                     continue;
                 }
             };
-            let Some(content) = content else { continue };
+            let Some((content, person)) = content else {
+                continue;
+            };
             let (iw, ih) = match &content {
                 Content::Frame(frame) => (frame.width() as f32, frame.height() as f32),
                 Content::Raster(raster) => (raster.width as f32, raster.height as f32),
@@ -398,6 +405,7 @@ impl Compositor {
             let region = source.crop.uv((iw, ih));
             // Same mask, border and shadow as the macOS shader.
             let effects = &source.effects;
+            let person = person.filter(|_| effects.remove_background);
             let radius = match effects.mask {
                 Mask::None => 0.0,
                 Mask::Rounded => effects.radius.max(0.0),
@@ -420,18 +428,30 @@ impl Compositor {
             if effects.shadow {
                 let blur = (w.min(h) * 0.05).clamp(6.0, 48.0);
                 let dy = blur * 0.45;
-                // Enlarged so the blur fits.
+                // The person's silhouette casts its shadow in the same
+                // rectangle; the shape, in one enlarged so the blur fits.
+                let (sx, sy, sw, sh) = if person.is_some() {
+                    (x, y + dy, w, h)
+                } else {
+                    (
+                        x - blur * 1.5,
+                        y - blur * 1.5 + dy,
+                        w + blur * 3.0,
+                        h + blur * 3.0,
+                    )
+                };
                 layers.push(Layer {
                     content: Content::Color(0),
-                    x: x - blur * 1.5,
-                    y: y - blur * 1.5 + dy,
-                    w: w + blur * 3.0,
-                    h: h + blur * 3.0,
+                    x: sx,
+                    y: sy,
+                    w: sw,
+                    h: sh,
                     opacity: source.opacity,
                     region,
                     fx: Fx {
                         shape: Some(shape),
                         shadow: Some((blur, 0.5)),
+                        person: person.clone(),
                     },
                 });
             }
@@ -447,6 +467,7 @@ impl Compositor {
                 fx: Fx {
                     shape: shaped.then_some(shape),
                     shadow: None,
+                    person,
                 },
             });
         }
@@ -550,6 +571,7 @@ impl Compositor {
                     border_rgb: 0,
                 }),
                 shadow: Some((blur, 0.45)),
+                person: None,
             },
         });
         layers.push(Layer {
@@ -1103,8 +1125,8 @@ fn draw(
         if x0 >= x1 || y0 >= y1 {
             continue;
         }
-        if let Some(shape) = layer.fx.shape {
-            draw_shaped(rgb, tw, (x0, x1, y0, y1), (sx, sy), layer, shape, alpha);
+        if layer.fx.shape.is_some() || layer.fx.person.is_some() {
+            draw_shaped(rgb, tw, (x0, x1, y0, y1), (sx, sy), layer, alpha);
             continue;
         }
         let blend = |dst: &mut [u8], src: [u8; 3]| {
@@ -1194,24 +1216,45 @@ fn background(layers: &[Layer], (cw, ch): (f32, f32)) -> (usize, u32) {
         .unwrap_or((0, 0))
 }
 
-/// Slow path of `draw` for a layer with a shape: per pixel, the source is
-/// clipped to the rounded box, gets its border, or becomes its soft shadow.
-/// Mirrors the macOS shader; `alpha` is the layer opacity in 0..=256.
+/// Slow path of `draw` for a layer with a shape or a person mask: per
+/// pixel, the source keeps only the person, is clipped to the rounded box,
+/// gets its border, or becomes its soft shadow. Mirrors the macOS shader;
+/// `alpha` is the layer opacity in 0..=256.
 fn draw_shaped(
     rgb: &mut [u8],
     tw: usize,
     (x0, x1, y0, y1): (usize, usize, usize, usize),
     (sx, sy): (f32, f32),
     layer: &Layer,
-    shape: Shape,
     alpha: u32,
 ) {
     let k = alpha as f32 / 256.0;
     let (lx, ly, lw, lh) = (layer.x * sx, layer.y * sy, layer.w * sx, layer.h * sy);
     let (cx, cy) = (layer.x + layer.w / 2.0, layer.y + layer.h / 2.0);
-    let half = (shape.w / 2.0, shape.h / 2.0);
-    let border_rgb = unpack(shape.border_rgb);
+    let shape = layer.fx.shape;
+    let border_rgb = unpack(shape.map_or(0, |s| s.border_rgb));
     let [u0, v0, u1, v1] = layer.region;
+    let person = match &layer.fx.person {
+        Some(mask) => match mask.lock_read() {
+            Some(lock) => Some((mask, lock)),
+            None => return,
+        },
+        None => None,
+    };
+    let person = match &person {
+        Some((mask, lock)) => match Matte::new(mask, lock) {
+            Some(matte) => Some(matte),
+            None => return,
+        },
+        None => None,
+    };
+    // Shadow taps of the silhouette, `blur` canvas pixels apart.
+    let step = layer.fx.shadow.map_or((0.0, 0.0), |(blur, _)| {
+        (
+            blur / layer.w.max(1e-3) * (u1 - u0),
+            blur / layer.h.max(1e-3) * (v1 - v0),
+        )
+    });
     let frame = match &layer.content {
         Content::Frame(frame) => frame.lock_read().map(|lock| (frame, lock)),
         _ => None,
@@ -1225,7 +1268,11 @@ fn draw_shaped(
         let py = (y as f32 + 0.5) / sy - cy;
         for x in x0..x1 {
             let px = (x as f32 + 0.5) / sx - cx;
-            let d = rounded_box((px, py), half, shape.radius);
+            // Normalized source position of this pixel.
+            let uv = (
+                u0 + ((x as f32 + 0.5 - lx) / lw.max(1e-3)).clamp(0.0, 1.0) * (u1 - u0),
+                v0 + ((y as f32 + 0.5 - ly) / lh.max(1e-3)).clamp(0.0, 1.0) * (v1 - v0),
+            );
             // Premultiplied source color and alpha, in 0..=1.
             let (src, a) = match &layer.content {
                 Content::Color(c) => (unpack(*c), 1.0),
@@ -1248,12 +1295,36 @@ fn draw_shaped(
                     (unpack(u32::from_be_bytes([0, r, g, b])), a as f32 / 255.0)
                 }
             };
-            let (src, a) = match layer.fx.shadow {
-                Some((blur, strength)) => {
+            let (src, a) = match (&person, layer.fx.shadow) {
+                (Some(matte), None) => {
+                    let m = matte.at(uv);
+                    (src.map(|c| c * m), a * m)
+                }
+                _ => (src, a),
+            };
+            let (src, a) = match (shape, layer.fx.shadow) {
+                (_, Some((_, strength))) if person.is_some() => {
+                    let matte = person.as_ref().map_or(0.0, |matte| {
+                        let mut sum = 0.0;
+                        for i in -1..=1 {
+                            for j in -1..=1 {
+                                let (di, dj) = (i as f32 * step.0, j as f32 * step.1);
+                                sum += matte.at((uv.0 + di, uv.1 + dj));
+                            }
+                        }
+                        sum / 9.0
+                    });
+                    let cover = matte * strength;
+                    (src.map(|c| c * cover), a * cover)
+                }
+                (None, _) => (src, a),
+                (Some(shape), Some((blur, strength))) => {
+                    let d = rounded_box((px, py), (shape.w / 2.0, shape.h / 2.0), shape.radius);
                     let cover = (1.0 - smoothstep(-blur, blur, d)) * strength;
                     (src.map(|c| c * cover), a * cover)
                 }
-                None if shape.border > 0.0 => {
+                (Some(shape), None) if shape.border > 0.0 => {
+                    let d = rounded_box((px, py), (shape.w / 2.0, shape.h / 2.0), shape.radius);
                     let outer = (0.5 - d).clamp(0.0, 1.0);
                     let inner = (0.5 - (d + shape.border)).clamp(0.0, 1.0);
                     let ring = outer - inner;
@@ -1263,7 +1334,8 @@ fn draw_shaped(
                     }
                     (out, a * inner + ring)
                 }
-                None => {
+                (Some(shape), None) => {
+                    let d = rounded_box((px, py), (shape.w / 2.0, shape.h / 2.0), shape.radius);
                     let outer = (0.5 - d).clamp(0.0, 1.0);
                     (src.map(|c| c * outer), a * outer)
                 }
@@ -1277,6 +1349,37 @@ fn draw_shaped(
                 *dst = q8(s * k * 255.0 + *dst as f32 * keep);
             }
         }
+    }
+}
+
+/// Reads a one-channel person mask covering the whole frame.
+struct Matte<'a> {
+    plane: platform::cv::Plane<'a>,
+}
+
+impl<'a> Matte<'a> {
+    fn new(mask: &PixelBuffer, lock: &'a platform::cv::ReadLock<'_>) -> Option<Self> {
+        if mask.pixel_format() != kCVPixelFormatType_OneComponent8 {
+            return None;
+        }
+        let plane = lock.plane(0)?;
+        (plane.width > 0 && plane.height > 0).then_some(Self { plane })
+    }
+
+    /// The mask with contrast at the normalized position `(u, v)`, nearest
+    /// pixel: what the model sees half-way (background showing through,
+    /// doubtful objects) goes away, and the edge gets sharper.
+    fn at(&self, (u, v): (f32, f32)) -> f32 {
+        let (w, h) = (self.plane.width, self.plane.height);
+        let x = ((u.clamp(0.0, 1.0) * w as f32) as usize).min(w - 1);
+        let y = ((v.clamp(0.0, 1.0) * h as f32) as usize).min(h - 1);
+        let value = self
+            .plane
+            .data
+            .get(y * self.plane.stride + x)
+            .copied()
+            .unwrap_or(0);
+        smoothstep(0.3, 0.7, value as f32 / 255.0)
     }
 }
 
@@ -1397,6 +1500,24 @@ mod tests {
         frame.into_shared()
     }
 
+    /// A person mask: 255 (person) inside `x0..x1, y0..y1`, 0 outside.
+    fn person_mask(w: u32, h: u32, (x0, x1, y0, y1): (usize, usize, usize, usize)) -> PixelBuffer {
+        let mut mask =
+            PixelBufferMut::new(w, h, kCVPixelFormatType_OneComponent8, ColorMatrix::Bt709)
+                .unwrap();
+        {
+            let mut lock = mask.lock().unwrap();
+            let plane = lock.plane_mut(0).unwrap();
+            for y in 0..plane.height {
+                for x in 0..plane.width {
+                    let inside = (x0..x1).contains(&x) && (y0..y1).contains(&y);
+                    plane.data[y * plane.stride + x] = if inside { 255 } else { 0 };
+                }
+            }
+        }
+        mask.into_shared()
+    }
+
     fn luma_at(frame: &PixelBuffer, x: usize, y: usize) -> u8 {
         let lock = frame.lock_read().unwrap();
         let plane = lock.plane(0).unwrap();
@@ -1478,6 +1599,7 @@ mod tests {
                 ..shape
             }),
             shadow: Some((8.0, 0.6)),
+            person: None,
         };
         let mut circle = layer(
             Content::Frame(bgra(32, 32, 200, 40, 90)),
@@ -1485,11 +1607,29 @@ mod tests {
             1.0,
         );
         circle.fx.shape = Some(shape);
+        let mask = person_mask(16, 9, (5, 11, 2, 9));
+        let mut person_shadow = layer(Content::Color(0), (20.0, 33.0, 64.0, 36.0), 1.0);
+        person_shadow.fx = Fx {
+            shape: Some(Shape {
+                border: 0.0,
+                ..shape
+            }),
+            shadow: Some((6.0, 0.5)),
+            person: Some(mask.clone()),
+        };
+        let mut person = layer(
+            Content::Frame(bgra(64, 36, 30, 220, 120)),
+            (20.0, 30.0, 64.0, 36.0),
+            1.0,
+        );
+        person.fx.person = Some(mask);
         vec![
             layer(Content::Color(0x203040), (0.0, 0.0, 160.0, 90.0), 1.0),
             video,
             shadow,
             circle,
+            person_shadow,
+            person,
             layer(
                 Content::Raster(Arc::new(raster)),
                 (5.0, 50.0, 48.0, 36.0),
@@ -1514,6 +1654,29 @@ mod tests {
             }
         }
         worst
+    }
+
+    #[test]
+    fn the_person_mask_removes_the_background() {
+        let mut person = layer(
+            Content::Frame(bgra(32, 18, 255, 255, 255)),
+            (0.0, 0.0, 160.0, 90.0),
+            1.0,
+        );
+        // The left half of the frame is the person.
+        person.fx.person = Some(person_mask(16, 9, (0, 8, 0, 9)));
+        let layers = [
+            layer(Content::Color(0x000000), (0.0, 0.0, 160.0, 90.0), 1.0),
+            person,
+        ];
+        let mut cpu = compositor(160, 90);
+        cpu.gpu = None;
+        let frame = cpu.render_mix(&layers, None, 1.0, Target::Program).unwrap();
+        assert!(luma_at(&frame, 40, 45) > 200, "the person is drawn");
+        assert!(
+            luma_at(&frame, 120, 45) < 30,
+            "the background shows through"
+        );
     }
 
     #[test]
@@ -1845,6 +2008,44 @@ mod tests {
         assert_eq!(luma_at(&out, 32, 16), 235);
         assert_eq!(luma_at(&out, 2, 16), 16);
         assert_eq!(luma_at(&out, 61, 16), 16);
+    }
+
+    #[test]
+    fn remove_background_keeps_the_person_mask() {
+        for remove in [false, true] {
+            let mut comp = compositor(64, 32);
+            let mut scene = Scene::new("s");
+            let mut source = Source::new(
+                "screen",
+                SourceKind::Display {
+                    display_id: 1,
+                    show_cursor: false,
+                    uuid: None,
+                },
+                (64, 32),
+            );
+            source.set_rect((0.0, 0.0, 64.0, 32.0));
+            source.effects.remove_background = remove;
+            source.effects.shadow = true;
+            scene.sources.push(source);
+            let layers = comp.compose_at(&scene, 0, |_| {
+                Some(SourceFrame {
+                    frame: bgra(64, 32, 255, 255, 255),
+                    person: Some(person_mask(16, 9, (0, 8, 0, 9))),
+                })
+            });
+            let masked: Vec<_> = layers.iter().filter(|l| l.fx.person.is_some()).collect();
+            if !remove {
+                assert!(masked.is_empty(), "the mask is only used when asked");
+                continue;
+            }
+            assert_eq!(masked.len(), 2, "the frame and its shadow");
+            let shadow = masked.iter().find(|l| l.fx.shadow.is_some()).unwrap();
+            let frame = masked.iter().find(|l| l.fx.shadow.is_none()).unwrap();
+            // The silhouette's shadow sits in the frame's rectangle, lower.
+            assert_eq!((shadow.x, shadow.w, shadow.h), (frame.x, frame.w, frame.h));
+            assert!(shadow.y > frame.y);
+        }
     }
 
     #[test]

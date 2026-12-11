@@ -185,6 +185,7 @@ impl Compositor {
                     border_rgb: 0,
                 }),
                 shadow: Some((blur, 0.45)),
+                person: None,
             },
         });
         self.twitch_layers.push(Layer {
