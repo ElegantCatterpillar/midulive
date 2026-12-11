@@ -630,6 +630,24 @@ fn capture_floor(frame_interval: Duration) -> Duration {
 mod tests {
     use super::*;
 
+    /// Frames per second Windows delivers with `floor` on a `hz` display.
+    fn delivered_fps(floor: Duration, hz: f64) -> f64 {
+        let vsync = 1.0 / hz;
+        let vsyncs = (floor.as_secs_f64() / vsync - 1e-9).ceil().max(1.0);
+        1.0 / (vsyncs * vsync)
+    }
+
+    #[test]
+    fn capture_floor_keeps_the_output_rate_on_every_refresh_rate() {
+        for fps in [30.0, 60.0] {
+            let floor = capture_floor(Duration::from_secs_f64(1.0 / fps));
+            for hz in [59.94, 60.0, 75.0, 120.0, 144.0, 165.0, 180.0, 240.0] {
+                let got = delivered_fps(floor, hz);
+                assert!(got >= fps.min(hz) - 0.1, "{hz} Hz at {fps} fps delivers {got:.1} fps");
+            }
+        }
+    }
+
     fn device(id: &str, name: &str) -> platform::camera::Device {
         platform::camera::Device {
             id: id.into(),
