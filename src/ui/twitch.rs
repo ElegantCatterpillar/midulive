@@ -166,7 +166,8 @@ impl Twitch {
     }
 
     fn client_id(&self, cx: &App) -> Option<String> {
-        twitch::client_id(&self.main.upgrade()?.read(cx).config.twitch_client)
+        let saved = self.main.upgrade().map(|m| m.read(cx).config.twitch_client.clone());
+        twitch::client_id(&saved.unwrap_or_default())
     }
 
     /// Si Ajustes debe pedir el Client ID. Con la sesión abierta no: sus

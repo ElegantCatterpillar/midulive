@@ -46,9 +46,15 @@ function Install-Midulive {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpacked)
         if (-not (Test-Path (Join-Path $unpacked 'midulive.exe'))) { throw 'The package has no midulive.exe.' }
-        if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
+        # The previous version moves aside and comes back if the new one can't take its place.
+        $previous = Join-Path $temp 'previous'
+        if (Test-Path $dir) { Move-Item $dir $previous }
         New-Item -ItemType Directory (Split-Path $dir) -Force | Out-Null
-        Move-Item $unpacked $dir
+        try { Move-Item $unpacked $dir }
+        catch {
+            if (Test-Path $previous) { Move-Item $previous $dir }
+            throw
+        }
     } finally {
         Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -70,9 +76,9 @@ if (Get-Process midulive -ErrorAction SilentlyContinue | Where-Object { `$_.Path
     throw 'Close Midulive before uninstalling it.'
 }
 Remove-Item '$(& $quoted $shortcut)' -Force -ErrorAction SilentlyContinue
-Remove-Item '$key' -Recurse -Force -ErrorAction SilentlyContinue
 Set-Location `$env:TEMP
 Remove-Item '$(& $quoted $dir)' -Recurse -Force
+Remove-Item '$key' -Recurse -Force -ErrorAction SilentlyContinue
 "@ | Set-Content $uninstall -Encoding UTF8
 
     New-Item $key -Force | Out-Null
