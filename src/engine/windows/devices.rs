@@ -231,6 +231,9 @@ fn run(
         let mut session = match opened {
             Ok(session) => {
                 warned = false;
+                if !session.limit_rate(frame_interval) {
+                    log::debug!("This Windows copies capture frames at the display refresh rate");
+                }
                 session
             }
             Err(e) => {

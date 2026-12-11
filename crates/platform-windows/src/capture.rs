@@ -5,8 +5,9 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -345,6 +346,14 @@ impl Session {
         })
     }
 
+    /// Asks Windows for at most one frame per `interval`. Without it frames
+    /// are copied at the display's refresh rate (180 Hz on some monitors) even
+    /// when only 60 are used. `false` before Windows 11 24H2, which lacks it.
+    pub fn limit_rate(&self, interval: Duration) -> bool {
+        let ticks = (interval.as_nanos() / 100).min(i64::MAX as u128) as i64;
+        self.session.SetMinUpdateInterval(TimeSpan { Duration: ticks }).is_ok()
+    }
+
     /// The window was closed or the display disconnected.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
@@ -573,5 +582,19 @@ mod tests {
             crate::d3d::shared().is_some(),
             "frames stay on the GPU when the shared device exists"
         );
+    }
+
+    #[test]
+    fn limits_the_capture_rate_where_windows_allows_it() {
+        let _device = crate::d3d::device_test_lock();
+        let primary = displays().into_iter().find(|d| d.primary).expect("a primary display");
+        let session = Session::open(&Target::Display(primary.name.clone()), false).expect("capture opens");
+        let interval = Duration::from_micros(16_667);
+        if session.limit_rate(interval) {
+            // TimeSpan counts 100 ns ticks.
+            assert_eq!(session.session.MinUpdateInterval().unwrap().Duration, 166_670);
+        } else {
+            assert!(session.session.MinUpdateInterval().is_err(), "only older Windows refuses");
+        }
     }
 }
