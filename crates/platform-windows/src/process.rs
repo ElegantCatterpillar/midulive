@@ -1,6 +1,8 @@
 //! Process information and thread scheduling.
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, FILETIME, HANDLE, STILL_ACTIVE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, HWND, LPARAM, STILL_ACTIVE,
+};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::Power::{
     PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired, PowerRequestSystemRequired, PowerSetRequest,
@@ -10,12 +12,114 @@ use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF
 use windows::Win32::System::SystemInformation::{GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO};
 use windows::Win32::System::SystemServices::POWER_REQUEST_CONTEXT_VERSION;
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, GetExitCodeProcess, GetProcessTimes, OpenProcess,
-    POWER_REQUEST_CONTEXT_SIMPLE_STRING, PROCESS_QUERY_LIMITED_INFORMATION, REASON_CONTEXT, REASON_CONTEXT_0,
-    SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
-    THREAD_PRIORITY_TIME_CRITICAL,
+    CreateMutexW, GetCurrentProcess, GetCurrentThread, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+    POWER_REQUEST_CONTEXT_SIMPLE_STRING, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, REASON_CONTEXT, REASON_CONTEXT_0, SetThreadPriority, THREAD_PRIORITY,
+    THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
 };
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE,
+    SetForegroundWindow, ShowWindow,
+};
+use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
+
+/// Marks the running app with a named mutex so a second launch can tell it is
+/// not the first. Dropping it frees the name; Windows also frees it when the
+/// process ends, crash included.
+pub struct SingleInstance(Option<HANDLE>);
+
+// SAFETY: a mutex handle is a kernel handle; any thread may close it.
+unsafe impl Send for SingleInstance {}
+unsafe impl Sync for SingleInstance {}
+
+impl SingleInstance {
+    /// Claims `name` for this process. Returns `None` when another holder
+    /// already has it. If Windows refuses to create the mutex, the claim is
+    /// granted without one: a failed check must not stop the app from opening.
+    pub fn acquire(name: &str) -> Option<Self> {
+        let name = HSTRING::from(format!(r"Local\{name}"));
+        // SAFETY: `name` lives until the call returns.
+        match unsafe { CreateMutexW(None, false, &name) } {
+            // The handle is valid even when the mutex already existed; close it.
+            Ok(handle) if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS => {
+                // SAFETY: `handle` was just opened and is closed once.
+                let _ = unsafe { CloseHandle(handle) };
+                None
+            }
+            Ok(handle) => Some(Self(Some(handle))),
+            Err(e) => {
+                log::warn!("Could not create the single instance mutex: {e}");
+                Some(Self(None))
+            }
+        }
+    }
+}
+
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            // SAFETY: `handle` was created in `acquire` and is closed once.
+            let _ = unsafe { CloseHandle(handle) };
+        }
+    }
+}
+
+/// Restores and brings forward the main window of another running process of
+/// this same executable (by file name). Returns whether it found one.
+///
+/// A process the user just launched may take the foreground, so the second
+/// launch hands it to the first instance before it exits.
+pub fn activate_other_instance() -> bool {
+    let Some(own) = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_ascii_lowercase())) else {
+        return false;
+    };
+    struct Search {
+        own: std::ffi::OsString,
+        pid: u32,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` is the `Search` borrowed by `EnumWindows` below.
+        let search = unsafe { &mut *(lparam.0 as *mut Search) };
+        // SAFETY: plain queries on a window handle Windows gave us.
+        let main = unsafe { IsWindowVisible(hwnd).as_bool() && GetWindow(hwnd, GW_OWNER).is_err() };
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if main && pid != search.pid && image_file_name(pid).is_some_and(|name| name == search.own) {
+            search.found = Some(hwnd);
+            return false.into();
+        }
+        true.into()
+    }
+    let mut search = Search { own, pid: std::process::id(), found: None };
+    // SAFETY: `search` outlives the enumeration, which runs synchronously.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize)) };
+    let Some(hwnd) = search.found else {
+        return false;
+    };
+    // SAFETY: `hwnd` is a top-level window found above; a stale handle only makes these fail.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+    true
+}
+
+/// Lower-case file name of the executable of process `pid`.
+fn image_file_name(pid: u32) -> Option<std::ffi::OsString> {
+    // SAFETY: limited query access; the handle is closed below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buffer = [0u16; 1024];
+    let mut len = buffer.len() as u32;
+    // SAFETY: `buffer` holds `len` wide characters.
+    let read = unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut len) };
+    let _ = unsafe { CloseHandle(process) };
+    read.ok()?;
+    let path = std::path::PathBuf::from(String::from_utf16_lossy(&buffer[..len as usize]));
+    path.file_name().map(|n| n.to_ascii_lowercase())
+}
 
 /// Sends the output of a GUI build (no console of its own) to the console of
 /// the process that started it, if it has one. Used by the command line modes.
@@ -266,6 +370,21 @@ mod tests {
     fn the_current_process_is_alive() {
         assert!(is_alive(std::process::id()));
         assert!(!is_alive(0));
+    }
+
+    #[test]
+    fn only_the_first_holder_claims_the_instance() {
+        let name = format!("Midulive.Test.{}", std::process::id());
+        let first = SingleInstance::acquire(&name).expect("first instance");
+        assert!(SingleInstance::acquire(&name).is_none(), "a second claim must fail while the first lives");
+        drop(first);
+        assert!(SingleInstance::acquire(&name).is_some(), "the name is free again once the first is dropped");
+    }
+
+    #[test]
+    fn no_other_instance_window_to_activate() {
+        // The test binary opens no windows, so there is nothing to bring forward.
+        assert!(!activate_other_instance());
     }
 
     #[test]

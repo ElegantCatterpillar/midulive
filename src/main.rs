@@ -85,6 +85,15 @@ fn main() {
         #[allow(unreachable_code)]
         return;
     }
+    // macOS keeps one instance through LaunchServices; on Windows a second
+    // launch brings the open window forward and exits.
+    #[cfg(windows)]
+    let Some(_instance) = platform::process::SingleInstance::acquire("Midulive.App") else {
+        let shown = platform::process::activate_other_instance();
+        log::info!("Midulive is already running (window brought forward: {shown})");
+        logging::flush();
+        return;
+    };
     ui::run();
 }
 
