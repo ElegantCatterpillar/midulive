@@ -6,6 +6,7 @@ use windows::Win32::System::Power::{
     PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired, PowerRequestSystemRequired, PowerSetRequest,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::System::SystemInformation::{GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO};
 use windows::Win32::System::SystemServices::POWER_REQUEST_CONTEXT_VERSION;
 use windows::Win32::System::Threading::{
@@ -14,7 +15,7 @@ use windows::Win32::System::Threading::{
     SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
     THREAD_PRIORITY_TIME_CRITICAL,
 };
-use windows::core::PWSTR;
+use windows::core::{PCWSTR, PWSTR, w};
 
 /// Sends the output of a GUI build (no console of its own) to the console of
 /// the process that started it, if it has one. Used by the command line modes.
@@ -100,8 +101,63 @@ pub fn phys_footprint() -> Option<u64> {
 pub fn sysctl_string(name: &str) -> Option<String> {
     match name {
         "machdep.cpu.brand_string" => std::env::var("PROCESSOR_IDENTIFIER").ok(),
+        "kern.osproductversion" => windows_version(),
         _ => None,
     }
+}
+
+/// "11 24H2 (build 26100.2894)". Read from the registry: without a manifest,
+/// `GetVersionEx` reports Windows 8.
+fn windows_version() -> Option<String> {
+    let build: u32 = registry_string(w!("CurrentBuildNumber"))?.parse().ok()?;
+    // Windows 11 kept the major version 10; the build tells them apart.
+    let product = if build >= 22000 { "11" } else { "10" };
+    let release = registry_string(w!("DisplayVersion")).or_else(|| registry_string(w!("ReleaseId")));
+    let update = registry_dword(w!("UBR")).map(|ubr| format!(".{ubr}")).unwrap_or_default();
+    Some(match release {
+        Some(release) => format!("{product} {release} (build {build}{update})"),
+        None => format!("{product} (build {build}{update})"),
+    })
+}
+
+const CURRENT_VERSION: PCWSTR = w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+
+fn registry_string(value: PCWSTR) -> Option<String> {
+    let mut buffer = [0u16; 128];
+    let mut size = size_of_val(&buffer) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            CURRENT_VERSION,
+            value,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..len])).filter(|s| !s.is_empty())
+}
+
+fn registry_dword(value: PCWSTR) -> Option<u32> {
+    let mut data = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            CURRENT_VERSION,
+            value,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut data).cast()),
+            Some(&mut size),
+        )
+    };
+    status.is_ok().then_some(data)
 }
 
 /// Numeric value of a macOS `sysctl` key. Windows equivalents are answered where they exist.
@@ -210,6 +266,13 @@ mod tests {
     fn the_current_process_is_alive() {
         assert!(is_alive(std::process::id()));
         assert!(!is_alive(0));
+    }
+
+    #[test]
+    fn reports_the_windows_version() {
+        let version = sysctl_string("kern.osproductversion").expect("Windows version");
+        assert!(version.starts_with("10 ") || version.starts_with("11 "), "{version}");
+        assert!(version.contains("(build "), "{version}");
     }
 
     #[test]
