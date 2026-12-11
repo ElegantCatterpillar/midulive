@@ -432,7 +432,7 @@ fn signature_report(app: &Path) -> Result<String> {
         $dir = $env:MIDULIVE_VERIFY_DIR
         $exe = Get-Item -LiteralPath (Join-Path $dir 'midulive.exe')
         "version`t$($exe.VersionInfo.ProductVersion)"
-        $others = @(Get-ChildItem -LiteralPath $dir -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll' })
+        $others = @(Get-ChildItem -LiteralPath $dir -Recurse -File -Force | Where-Object { $_.Extension -in '.exe', '.dll' })
         foreach ($program in @($exe) + $others) {
             $signature = Get-AuthenticodeSignature -LiteralPath $program.FullName
             "file`t$($program.Name)`t$($signature.Status)`t$($signature.SignerCertificate.Subject)"
@@ -862,7 +862,7 @@ mod tests {
         assert_eq!(installed_app(&exe), None, "cargo run o una copia suelta");
         std::fs::write(app.join(UNINSTALLER), "").unwrap();
         assert_eq!(installed_app(&exe), Some(app.clone()));
-        assert!(!updates_itself(), "sin publicador fijado no busca versiones");
+        assert_eq!(updates_itself(), !WINDOWS_PUBLISHER.is_empty(), "sin publicador fijado no busca versiones");
         std::fs::remove_dir_all(&app).unwrap();
     }
 
@@ -872,7 +872,8 @@ mod tests {
         let app = scratch("verify");
         std::fs::copy(std::env::current_exe().unwrap(), app.join(EXE_NAME)).unwrap();
         let report = signature_report(&app).unwrap();
-        assert!(report.lines().any(|line| line.starts_with("version\t")), "{report}");
+        // `verify` compares this exact version, so the exe has to carry it as is (not 0.4.0.0, not empty).
+        assert!(report.lines().any(|line| line == format!("version\t{}", Version::current())), "{report}");
         assert!(report.lines().any(|line| line.starts_with("file\tmidulive.exe\tNotSigned\t")), "{report}");
         assert!(check_signatures(&report, "CN=Midulive", &Version::current()).is_err());
         assert!(verify(&app, &Version::current()).is_err());

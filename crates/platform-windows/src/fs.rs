@@ -24,7 +24,8 @@ pub fn is_writable(path: &Path) -> bool {
 /// atomic swap, so `b` steps aside, `a` takes its place and `b` takes `a`'s; when
 /// a step fails, the earlier ones are undone and both stay where they were. A
 /// folder with a file open in it (a running program, an antivirus scan) can't
-/// move: the caller retries.
+/// move: the caller retries. If undoing fails too, the error says where `b` was
+/// left.
 pub fn swap(a: &Path, b: &Path) -> std::io::Result<()> {
     if a == b {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
@@ -34,16 +35,38 @@ pub fn swap(a: &Path, b: &Path) -> std::io::Result<()> {
     let aside = std::path::PathBuf::from(aside);
     std::fs::rename(b, &aside)?;
     if let Err(error) = std::fs::rename(a, b) {
-        let _ = std::fs::rename(&aside, b);
-        return Err(error);
+        return Err(stranded(undo(&aside, b), error, &aside, b));
     }
     if let Err(error) = std::fs::rename(&aside, a) {
-        if std::fs::rename(b, a).is_ok() {
-            let _ = std::fs::rename(&aside, b);
-        }
-        return Err(error);
+        let undone = undo(b, a).and_then(|()| undo(&aside, b));
+        return Err(stranded(undone, error, &aside, b));
     }
     Ok(())
+}
+
+/// Undoes a step of `swap`, giving a file opened in the meantime 5 seconds to close.
+fn undo(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) if tries == 20 => return Err(error),
+            Err(_) => tries += 1,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+/// The error of a failed step of `swap`, naming where `b` is when it couldn't be undone.
+fn stranded(undone: std::io::Result<()>, error: std::io::Error, aside: &Path, b: &Path) -> std::io::Error {
+    match undone {
+        Ok(()) => error,
+        Err(undo) => std::io::Error::other(format!(
+            "{error}; undoing it failed too ({undo}): what was in {} is now in {}",
+            b.display(),
+            aside.display()
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -113,5 +136,16 @@ mod tests {
         assert!(super::swap(&a, &root.join("missing")).is_err());
         assert_eq!(entries(&root), ["a", "b"]);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn says_where_the_folder_was_left_when_undoing_fails() {
+        let aside = std::path::Path::new(r"C:\apps\Midulive.swap-7");
+        let b = std::path::Path::new(r"C:\apps\Midulive");
+        let busy = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let undone = super::stranded(Ok(()), busy(), aside, b);
+        assert_eq!(undone.kind(), std::io::ErrorKind::PermissionDenied);
+        let stuck = super::stranded(Err(busy()), busy(), aside, b).to_string();
+        assert!(stuck.contains(r"what was in C:\apps\Midulive is now in C:\apps\Midulive.swap-7"), "{stuck}");
     }
 }
