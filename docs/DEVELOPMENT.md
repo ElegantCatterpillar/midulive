@@ -55,6 +55,14 @@ It needs, on that Mac:
 
 Without the certificate or the profile, `--dry-run` still builds an ad-hoc signed app, but `release.sh` refuses to publish it.
 
+### Windows
+
+```powershell
+.\scripts\package.ps1
+```
+
+builds the current version and writes `dist\Midulive-X.Y.Z-windows-x64.zip` with its `.sha256`. Upload both to the GitHub release. `scripts/install.ps1` installs from the latest release that has them; set `MIDULIVE_REPO` (`owner/name`) to install from a fork. Set `MIDULIVE_TWITCH_CLIENT_ID` before packaging, or users have to paste their own Client ID in Settings.
+
 ### How the app updates
 
 The installed app asks GitHub for the latest release when it opens and every 6 hours (**Settings → General → Check for updates**, or **Midulive → Check for Updates…**). If it's newer, an **Update** button shows up in the title bar. Clicking it (never while streaming or recording) downloads the zip, checks its SHA-256 and requires the app inside to be signed by the same Developer ID team and notarized by Apple, so neither GitHub nor the network can slip in another app. The app then quits and relaunches itself with `--finish-update`, which waits for it to close, swaps the new bundle into place in one atomic step (`renamex_np`) and opens it. The swap happens only after the app quits because macOS revokes the permissions of a running app whose bundle changes on disk. If the app can't be replaced from where it is (translocated or not writable), the button opens the release page instead.
