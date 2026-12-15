@@ -2047,6 +2047,18 @@ impl Config {
         self.scenes.iter().find(|s| s.id == self.active_scene).unwrap_or(&self.scenes[0])
     }
 
+    /// Pone la escena `id` en el sitio de `onto` de la lista. Devuelve si se ha movido.
+    pub fn move_scene(&mut self, id: u64, onto: u64) -> bool {
+        let find = |id| self.scenes.iter().position(|s| s.id == id);
+        let (Some(from), Some(to)) = (find(id), find(onto)) else { return false };
+        if from == to {
+            return false;
+        }
+        let scene = self.scenes.remove(from);
+        self.scenes.insert(to, scene);
+        true
+    }
+
     pub fn active_scene_mut(&mut self) -> &mut Scene {
         let id = self.active_scene;
         let idx = self.scenes.iter().position(|s| s.id == id).unwrap_or(0);
@@ -2336,6 +2348,25 @@ mod tests {
         assert!(!scene.move_source(3, 3));
         assert!(!scene.move_source(9, 3));
         assert_eq!(order(&scene), [4, 2, 3, 1]);
+    }
+
+    #[test]
+    fn scenes_move_onto_the_place_of_another() {
+        let mut config = Config::default();
+        config.scenes = (1..=3)
+            .map(|id| {
+                let mut s = Scene::new("Escena");
+                s.id = id;
+                s
+            })
+            .collect();
+        let order = |c: &Config| c.scenes.iter().map(|s| s.id).collect::<Vec<_>>();
+        assert!(config.move_scene(1, 3));
+        assert_eq!(order(&config), [2, 3, 1]);
+        assert!(config.move_scene(1, 2));
+        assert_eq!(order(&config), [1, 2, 3]);
+        assert!(!config.move_scene(2, 2));
+        assert!(!config.move_scene(9, 2));
     }
 
     #[test]
