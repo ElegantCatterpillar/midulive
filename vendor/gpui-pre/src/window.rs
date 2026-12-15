@@ -4399,6 +4399,20 @@ impl Window {
                 .iter()
                 .cloned(),
         );
+        // Midulive: las zonas de control de la ventana (arrastrar, minimizar, maximizar,
+        // cerrar) se registran al pintar y no viajan con los hitboxes; sin esto una barra
+        // de título cacheada las pierde en cuanto se reutiliza y en Windows deja de responder.
+        if !self.rendered_frame.window_control_hitboxes.is_empty() {
+            let reused = &self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index];
+            let controls: Vec<_> = self
+                .rendered_frame
+                .window_control_hitboxes
+                .iter()
+                .filter(|(_, hitbox)| reused.iter().any(|r| r.id == hitbox.id))
+                .cloned()
+                .collect();
+            self.next_frame.window_control_hitboxes.extend(controls);
+        }
         self.next_frame.tooltip_requests.extend(
             self.rendered_frame.tooltip_requests
                 [range.start.tooltips_index..range.end.tooltips_index]
