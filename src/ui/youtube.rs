@@ -41,6 +41,12 @@ pub struct YouTube {
     pub expired: bool,
     poller: Option<yt_chat::ChatHandle>,
     pub status: Status,
+    /// Datos editables del directo activo (pestaña de información del panel).
+    pub video: Option<api::VideoInfo>,
+    pub video_busy: bool,
+    pub video_error: Option<String>,
+    /// Sube cada vez que `video` cambia, para que el formulario se rellene.
+    pub video_revision: u64,
 }
 
 impl YouTube {
@@ -58,6 +64,10 @@ impl YouTube {
             expired: false,
             poller: None,
             status: Status::Waiting,
+            video: None,
+            video_busy: false,
+            video_error: None,
+            video_revision: 0,
         }
     }
 
@@ -335,6 +345,8 @@ impl YouTube {
             });
         }
         self.channel = None;
+        self.video = None;
+        self.video_error = None;
         self.expired = false;
         self.status = Status::Waiting;
         self.chat.update(cx, |c, cx| c.remove_platform(Platform::YouTube, cx));
@@ -359,6 +371,63 @@ impl YouTube {
         if let Some(poller) = &self.poller {
             poller.look_now();
         }
+    }
+
+    // ----- información del directo -----
+
+    pub fn load_video(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else { return };
+        self.start_video(cx, move || client.video_info(), false);
+    }
+
+    pub fn save_video(&mut self, info: api::VideoInfo, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else { return };
+        self.start_video(
+            cx,
+            move || {
+                client.update_video(&info)?;
+                Ok(info)
+            },
+            true,
+        );
+    }
+
+    fn start_video(
+        &mut self,
+        cx: &mut Context<Self>,
+        job: impl FnOnce() -> anyhow::Result<api::VideoInfo> + Send + 'static,
+        saved: bool,
+    ) {
+        self.video_busy = true;
+        self.video_error = None;
+        cx.notify();
+        let session = self.session;
+        cx.spawn(async move |this, cx| {
+            let result = blocking(job).await;
+            this.update(cx, |this, cx| {
+                if this.session != session {
+                    return;
+                }
+                this.video_busy = false;
+                match result {
+                    Ok(info) => {
+                        this.video = Some(info);
+                        this.video_revision += 1;
+                        this.sync_tokens(cx);
+                        if saved {
+                            this.toast(Notification::success(tr("Directo actualizado", "Stream updated")).title("YouTube"), cx);
+                        }
+                    }
+                    Err(e) => {
+                        this.video_error = Some(format!("{e:#}"));
+                        this.api_error(e, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(super) fn sync_tokens(&self, cx: &mut App) {

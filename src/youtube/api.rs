@@ -344,6 +344,126 @@ fn parse_broadcasts(data: &Value) -> Vec<Broadcast> {
         .collect()
 }
 
+/// Datos editables del directo de YouTube (los del vídeo que lo emite).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoInfo {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub category_id: String,
+    pub tags: Vec<String>,
+    /// `public`, `unlisted` o `private`.
+    pub privacy: String,
+    /// Respuesta original: `videos.update` borra lo que no se reenvía.
+    raw: Value,
+}
+
+/// Categorías de vídeo de YouTube que se ofrecen: (id, español, inglés).
+pub const CATEGORIES: [(&str, &str, &str); 14] = [
+    ("20", "Videojuegos", "Gaming"),
+    ("22", "Gente y blogs", "People & Blogs"),
+    ("24", "Entretenimiento", "Entertainment"),
+    ("10", "Música", "Music"),
+    ("27", "Educación", "Education"),
+    ("28", "Ciencia y tecnología", "Science & Technology"),
+    ("17", "Deportes", "Sports"),
+    ("23", "Comedia", "Comedy"),
+    ("25", "Noticias y política", "News & Politics"),
+    ("26", "Cómo hacer y estilo", "Howto & Style"),
+    ("19", "Viajes y eventos", "Travel & Events"),
+    ("15", "Mascotas y animales", "Pets & Animals"),
+    ("2", "Automóviles", "Autos & Vehicles"),
+    ("29", "ONG y activismo", "Nonprofits & Activism"),
+];
+
+pub const PRIVACIES: [(&str, &str, &str); 3] =
+    [("public", "Público", "Public"), ("unlisted", "No listado", "Unlisted"), ("private", "Privado", "Private")];
+
+fn parse_video(data: &Value) -> Option<VideoInfo> {
+    let item = data["items"].get(0)?;
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    Some(VideoInfo {
+        id: item["id"].as_str()?.to_string(),
+        title: text(&item["snippet"]["title"]),
+        description: text(&item["snippet"]["description"]),
+        category_id: text(&item["snippet"]["categoryId"]),
+        tags: item["snippet"]["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect(),
+        privacy: text(&item["status"]["privacyStatus"]),
+        raw: item.clone(),
+    })
+}
+
+/// Cuerpo de `videos.update`: lo editado más lo que ya tenía y la API borraría si faltase.
+fn video_update_body(info: &VideoInfo) -> Value {
+    let mut snippet = serde_json::Map::new();
+    snippet.insert("title".into(), info.title.clone().into());
+    snippet.insert("description".into(), info.description.clone().into());
+    snippet.insert("categoryId".into(), info.category_id.clone().into());
+    snippet.insert("tags".into(), info.tags.clone().into());
+    if let Some(language) = info.raw["snippet"].get("defaultLanguage") {
+        snippet.insert("defaultLanguage".into(), language.clone());
+    }
+    let mut status = serde_json::Map::new();
+    status.insert("privacyStatus".into(), info.privacy.clone().into());
+    for key in ["embeddable", "license", "publicStatsViewable", "selfDeclaredMadeForKids"] {
+        if let Some(value) = info.raw["status"].get(key) {
+            status.insert(key.into(), value.clone());
+        }
+    }
+    serde_json::json!({ "id": info.id, "snippet": snippet, "status": status })
+}
+
+/// Etiquetas separadas por comas; YouTube admite 500 caracteres en total.
+pub fn parse_tags(text: &str) -> std::result::Result<Vec<String>, String> {
+    let tags: Vec<String> = text.split(',').map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).collect();
+    if tags.iter().map(|t| t.chars().count()).sum::<usize>() + tags.len().saturating_sub(1) > 500 {
+        return Err(tr("Las etiquetas admiten como máximo 500 caracteres", "Tags can be at most 500 characters in total").into());
+    }
+    Ok(tags)
+}
+
+#[cfg(test)]
+mod video_tests {
+    use super::*;
+
+    fn sample() -> Value {
+        serde_json::json!({"items": [{
+            "id": "v1",
+            "snippet": {"title": "Directo", "description": "Hola", "categoryId": "20", "tags": ["a", "b"], "defaultLanguage": "es", "channelId": "UC1"},
+            "status": {"privacyStatus": "public", "embeddable": true, "license": "youtube", "uploadStatus": "uploaded", "madeForKids": false}
+        }]})
+    }
+
+    #[test]
+    fn parses_the_editable_fields() {
+        let info = parse_video(&sample()).unwrap();
+        assert_eq!((info.id.as_str(), info.title.as_str(), info.category_id.as_str()), ("v1", "Directo", "20"));
+        assert_eq!(info.tags, ["a", "b"]);
+        assert_eq!(info.privacy, "public");
+        assert!(parse_video(&serde_json::json!({"items": []})).is_none());
+    }
+
+    #[test]
+    fn update_body_keeps_what_the_api_would_erase_and_drops_read_only_fields() {
+        let mut info = parse_video(&sample()).unwrap();
+        info.title = "Nuevo".into();
+        info.privacy = "unlisted".into();
+        let body = video_update_body(&info);
+        assert_eq!(body["snippet"]["title"], "Nuevo");
+        assert_eq!(body["snippet"]["defaultLanguage"], "es");
+        assert!(body["snippet"].get("channelId").is_none());
+        assert_eq!(body["status"]["privacyStatus"], "unlisted");
+        assert_eq!(body["status"]["embeddable"], true);
+        assert!(body["status"].get("uploadStatus").is_none() && body["status"].get("madeForKids").is_none());
+    }
+
+    #[test]
+    fn tags_are_comma_separated_and_limited() {
+        assert_eq!(parse_tags(" uno, dos ,,tres ").unwrap(), ["uno", "dos", "tres"]);
+        assert!(parse_tags(&"x,".repeat(300)).is_err());
+    }
+}
+
 #[cfg(test)]
 mod viewers_tests {
     #[test]
@@ -521,6 +641,20 @@ impl Client {
     pub fn active_broadcasts(&self) -> Result<Vec<Broadcast>> {
         let data = self.call("GET", "/liveBroadcasts?part=snippet&broadcastStatus=active&broadcastType=all&maxResults=5", None)?;
         Ok(parse_broadcasts(&data))
+    }
+
+    /// Datos editables del primer directo activo del canal.
+    pub fn video_info(&self) -> Result<VideoInfo> {
+        let live = self.active_broadcasts()?;
+        let first = live.first().ok_or_else(|| anyhow!(tr("No hay ningún directo activo en el canal", "There is no live stream active on the channel")))?;
+        let data = self.call("GET", &format!("/videos?part=snippet,status&id={}", encode(&first.id)), None)?;
+        parse_video(&data).ok_or_else(|| anyhow!(tr("YouTube no devolvió los datos del directo", "YouTube returned no data for the stream")))
+    }
+
+    /// Guarda los datos editados (50 unidades de cuota).
+    pub fn update_video(&self, info: &VideoInfo) -> Result<()> {
+        self.call("PUT", "/videos?part=snippet,status", Some(&video_update_body(info)))?;
+        Ok(())
     }
 
     /// Espectadores simultáneos sumados de uno o varios directos (1 unidad de cuota).

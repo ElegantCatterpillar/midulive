@@ -1108,6 +1108,13 @@ impl MainView {
         }
     }
 
+    /// Suelta la escena arrastrada `id` en el sitio de `onto` en la lista.
+    fn drop_scene(&mut self, id: u64, onto: u64, cx: &mut Context<Self>) {
+        if self.config.move_scene(id, onto) {
+            self.scene_changed(cx);
+        }
+    }
+
     fn reorder_selected(&mut self, delta: i32, cx: &mut Context<Self>) {
         let Some(id) = self.selected else { return };
         let sources = &mut self.config.active_scene_mut().sources;
@@ -1930,6 +1937,31 @@ impl Render for Shell {
                     ),
             )
             .into_any_element()
+    }
+}
+
+/// Escena que se arrastra en la lista para cambiar su orden.
+#[derive(Clone)]
+struct DraggedScene {
+    id: u64,
+    row: usize,
+    name: SharedString,
+}
+
+impl Render for DraggedScene {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .h(px(30.))
+            .max_w(px(260.))
+            .px_3()
+            .rounded(theme.radius)
+            .bg(palette::row_selected())
+            .border_1()
+            .border_color(palette::accent())
+            .shadow_md()
+            .opacity(0.92)
+            .child(div().min_w_0().truncate().text_sm().text_color(theme.foreground).child(self.name.clone()))
     }
 }
 
@@ -3248,15 +3280,24 @@ impl Dock {
         let rows = m.config.scenes.iter().enumerate().map(|(ix, scene)| {
             let active = scene.id == m.config.active_scene;
             let id = scene.id;
+            let dragged = DraggedScene { id, row: ix, name: scene.name.clone().into() };
             h_flex()
                 .id(("scene", ix))
                 .h(px(30.))
                 .px_2()
+                .py(px(2.))
                 .gap_2()
                 .rounded(theme.radius)
                 .cursor_pointer()
                 .when(active, |el| el.bg(palette::row_selected()))
                 .when(!active, |el| el.hover(|s| s.bg(palette::row_hover())))
+                .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                .drag_over::<DraggedScene>(move |style, dragged, _, _| match dragged.row.cmp(&ix) {
+                    std::cmp::Ordering::Greater => style.border_t_2().pt_0().border_color(palette::accent()),
+                    std::cmp::Ordering::Less => style.border_b_2().pb_0().border_color(palette::accent()),
+                    std::cmp::Ordering::Equal => style,
+                })
+                .on_drop(on(main, move |m, dragged: &DraggedScene, _, cx| m.drop_scene(dragged.id, id, cx)))
                 .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.focus_scene(id, cx)))
                 .on_mouse_down(MouseButton::Right, on(main, move |m, _: &MouseDownEvent, _, cx| m.focus_scene(id, cx)))
                 .child(

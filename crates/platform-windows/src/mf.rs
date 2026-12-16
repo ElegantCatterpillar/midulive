@@ -339,6 +339,12 @@ impl Transform {
                     let kind = unsafe { self.mft.GetOutputAvailableType(0, 0) }?;
                     unsafe { self.mft.SetOutputType(0, &kind, 0) }?;
                     self.refresh_output_info();
+                    // An asynchronous transform allows one ProcessOutput per
+                    // METransformHaveOutput, and this one spent it on the change: it
+                    // sends the event again. Asking now fails with E_UNEXPECTED on Intel.
+                    if self.events.is_some() {
+                        return Ok(false);
+                    }
                 }
                 Err(e) => return Err(e),
             }

@@ -13,7 +13,7 @@ use crate::twitch::chat::ChatStatus;
 use crate::twitch::commands;
 use crate::youtube::chat::Status as YtStatus;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Position};
+use gpui_kit::component::input::{Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Position, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -92,6 +92,14 @@ pub struct LivePanel {
     search_seq: u64,
     loaded_revision: u64,
     form_error: Option<String>,
+    // Pestaña de YouTube: el directo activo del canal.
+    yt_title: Entity<InputState>,
+    yt_description: Entity<TextareaState>,
+    yt_tags: Entity<InputState>,
+    yt_category: String,
+    yt_privacy: String,
+    yt_loaded_revision: u64,
+    yt_error: Option<String>,
     /// Sugerencia de comando seleccionada y si el usuario cerró la lista (Esc).
     suggestion_ix: usize,
     suggestions_dismissed: bool,
@@ -118,9 +126,15 @@ impl LivePanel {
         let title = cx.new(|cx| InputState::new(window, cx).placeholder(title_hint));
         let category = cx.new(|cx| InputState::new(window, cx).placeholder(category_hint));
         let tags = cx.new(|cx| InputState::new(window, cx).placeholder(tags_hint));
+        let yt_title = cx.new(|cx| InputState::new(window, cx));
+        let yt_description = cx.new(|cx| TextareaState::new(window, cx));
+        let yt_tags = cx.new(|cx| InputState::new(window, cx));
         let _subs = vec![
             cx.observe(&chat, |_, _, cx| cx.notify()),
-            cx.observe(&youtube, |_, _, cx| cx.notify()),
+            cx.observe_in(&youtube, window, |this: &mut Self, youtube, window, cx| {
+                this.sync_youtube_form(&youtube, window, cx);
+                cx.notify();
+            }),
             cx.observe_in(&twitch, window, |this: &mut Self, twitch, window, cx| {
                 this.sync_form(&twitch, window, cx);
                 cx.notify();
@@ -144,6 +158,11 @@ impl LivePanel {
                     cx.notify();
                 }
             }),
+            cx.subscribe_in(&yt_title, window, |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
         ];
         let mut this = Self {
             main,
@@ -163,6 +182,13 @@ impl LivePanel {
             search_seq: 0,
             loaded_revision: 0,
             form_error: None,
+            yt_title,
+            yt_description,
+            yt_tags,
+            yt_category: "20".into(),
+            yt_privacy: "public".into(),
+            yt_loaded_revision: 0,
+            yt_error: None,
             suggestion_ix: 0,
             suggestions_dismissed: false,
             placeholders_english: crate::i18n::is_english(),
@@ -332,6 +358,60 @@ impl LivePanel {
         };
         let tags = api::parse_tags(&self.tags.read(cx).value())?;
         Ok(api::ChannelInfo { title, game_id, game_name, broadcaster_language: self.language.clone(), tags })
+    }
+
+    /// Rellena la pestaña de YouTube cuando llegan los datos del directo.
+    fn sync_youtube_form(&mut self, youtube: &Entity<YouTube>, window: &mut Window, cx: &mut Context<Self>) {
+        let y = youtube.read(cx);
+        if y.video_revision == self.yt_loaded_revision {
+            return;
+        }
+        self.yt_loaded_revision = y.video_revision;
+        let Some(info) = y.video.clone() else { return };
+        self.yt_title.update(cx, |s, cx| s.set_value(info.title.clone(), window, cx));
+        self.yt_description.update(cx, |s, cx| s.set_value(info.description.clone(), window, cx));
+        self.yt_tags.update(cx, |s, cx| s.set_value(info.tags.join(", "), window, cx));
+        self.yt_category = info.category_id;
+        self.yt_privacy = info.privacy;
+        self.yt_error = None;
+    }
+
+    fn save_youtube(&mut self, cx: &mut Context<Self>) {
+        match self.youtube_form(cx) {
+            Ok(info) => {
+                self.yt_error = None;
+                self.youtube.update(cx, |y, cx| y.save_video(info, cx));
+            }
+            Err(error) => self.yt_error = Some(error),
+        }
+        cx.notify();
+    }
+
+    /// Los datos del directo con lo escrito en el formulario.
+    fn youtube_form(&self, cx: &App) -> Result<crate::youtube::api::VideoInfo, String> {
+        let mut info = self.youtube.read(cx).video.clone().ok_or_else(|| {
+            tr("Carga primero el directo activo", "Load the active stream first").to_string()
+        })?;
+        let title = self.yt_title.read(cx).value().trim().to_string();
+        let description = self.yt_description.read(cx).value().to_string();
+        if title.is_empty() {
+            return Err(tr("El título no puede estar vacío", "The title can't be empty").into());
+        }
+        if title.chars().count() > 100 {
+            return Err(tr("El título admite como máximo 100 caracteres", "The title can be at most 100 characters").into());
+        }
+        if description.len() > 5000 {
+            return Err(tr("La descripción admite como máximo 5000 bytes", "The description can be at most 5000 bytes").into());
+        }
+        if [&title, &description].iter().any(|t| t.contains(['<', '>'])) {
+            return Err(tr("YouTube no admite los caracteres < y > en el título ni en la descripción", "YouTube doesn't allow < or > in the title or description").into());
+        }
+        info.title = title;
+        info.description = description;
+        info.tags = crate::youtube::api::parse_tags(&self.yt_tags.read(cx).value())?;
+        info.category_id = self.yt_category.clone();
+        info.privacy = self.yt_privacy.clone();
+        Ok(info)
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -698,6 +778,109 @@ impl LivePanel {
         )
     }
 
+    fn youtube_tab(&self, cx: &mut Context<Self>) -> Div {
+        use crate::youtube::api::{CATEGORIES, PRIVACIES};
+        let y = self.youtube.read(cx);
+        let busy = y.video_busy;
+        let loaded = y.video.is_some();
+        let error = self.yt_error.clone().or_else(|| y.video_error.clone());
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let label = |text: &'static str| div().text_xs().font_semibold().text_color(muted).child(text);
+        let title_len = self.yt_title.read(cx).value().chars().count();
+        let choice = |id: &'static str, items: Vec<(String, &'static str)>, current: String, set: fn(&mut Self, String)| {
+            let shown = items.iter().find(|(v, _)| *v == current).map(|(_, n)| *n).unwrap_or("—");
+            let weak = cx.entity().downgrade();
+            Button::new(id).outline().small().label(shown).dropdown_caret(true).dropdown_menu(move |mut menu, _, _| {
+                for (value, name) in items.iter().cloned() {
+                    let weak = weak.clone();
+                    let checked = value == current;
+                    menu = menu.item(PopupMenuItem::new(name).checked(checked).on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| {
+                            set(this, value.clone());
+                            cx.notify();
+                        })
+                        .ok();
+                    }));
+                }
+                menu
+            })
+        };
+        let categories = CATEGORIES.iter().map(|(id, es, en)| (id.to_string(), tr(es, en))).collect();
+        let privacies = PRIVACIES.iter().map(|(id, es, en)| (id.to_string(), tr(es, en))).collect();
+        let category = choice("yt-category", categories, self.yt_category.clone(), |this, v| this.yt_category = v);
+        let privacy = choice("yt-privacy", privacies, self.yt_privacy.clone(), |this, v| this.yt_privacy = v);
+        let hint = (!loaded && error.is_none() && !busy)
+            .then(|| tr("Pulsa recargar para leer el directo activo.", "Press reload to read the active stream."));
+        let body = v_flex()
+            .gap_4()
+            .p_3()
+            .when_some(hint, |el, text| el.child(div().text_xs().text_color(muted).child(text)))
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .child(h_flex().justify_between().child(label(tr("TÍTULO", "TITLE"))).child(
+                        div().text_xs().text_color(if title_len > 100 { palette::live() } else { muted }).child(format!("{title_len}/100")),
+                    ))
+                    .child(Input::new(&self.yt_title).small()),
+            )
+            .child(v_flex().gap_1p5().child(label(tr("DESCRIPCIÓN", "DESCRIPTION"))).child(Textarea::new(&self.yt_description).small()))
+            .child(v_flex().gap_1p5().child(label(tr("CATEGORÍA", "CATEGORY"))).child(h_flex().child(category)))
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .child(label(tr("ETIQUETAS", "TAGS")))
+                    .child(Input::new(&self.yt_tags).small())
+                    .child(div().text_xs().text_color(muted).child(tr("Separadas por comas.", "Comma-separated."))),
+            )
+            .child(v_flex().gap_1p5().child(label(tr("VISIBILIDAD", "VISIBILITY"))).child(h_flex().child(privacy)))
+            .when_some(error, |el, error| {
+                el.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(theme.radius)
+                        .bg(palette::live().opacity(0.12))
+                        .text_color(palette::live())
+                        .text_xs()
+                        .child(error),
+                )
+            });
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(div().flex_1().min_h_0().child(v_flex().size_full().overflow_y_scrollbar().child(body)))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_2()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(
+                        Button::new("yt-reload")
+                            .ghost()
+                            .small()
+                            .icon(lucide("refresh-cw"))
+                            .tooltip(tr("Volver a cargar desde YouTube", "Reload from YouTube"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.youtube.update(cx, |y, cx| y.load_video(cx));
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("yt-save")
+                            .primary()
+                            .small()
+                            .label(tr("Actualizar", "Update"))
+                            .loading(busy)
+                            .disabled(busy || !loaded)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_youtube(cx))),
+                    ),
+            )
+    }
+
     fn info_tab(&self, cx: &mut Context<Self>) -> Div {
         let t = self.twitch.read(cx);
         let busy = t.channel_busy;
@@ -865,6 +1048,13 @@ impl LivePanel {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PanelTab {
+    Chat,
+    Twitch,
+    YouTube,
+}
+
 impl Render for LivePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
@@ -904,22 +1094,47 @@ impl Render for LivePanel {
                     .tooltip(tr("Ocultar el panel", "Hide the panel"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
             );
-        // La información del stream es de Twitch: sin Twitch sólo queda el chat.
-        if !twitch_on {
-            self.tab = 0;
+        // Pestañas: el chat siempre; la información del stream de Twitch y la de YouTube, si hay cuenta.
+        let mut kinds = vec![PanelTab::Chat];
+        if twitch_on {
+            kinds.push(PanelTab::Twitch);
         }
-        let labels = if twitch_on { vec!["Chat", tr("Información del stream", "Stream info")] } else { vec!["Chat"] };
+        if youtube_on {
+            kinds.push(PanelTab::YouTube);
+        }
+        self.tab = self.tab.min(kinds.len() - 1);
+        let labels: Vec<&'static str> = kinds
+            .iter()
+            .map(|k| match k {
+                PanelTab::Chat => "Chat",
+                PanelTab::Twitch => tr("Información del stream", "Stream info"),
+                PanelTab::YouTube => "YouTube",
+            })
+            .collect();
+        let tab_kinds = kinds.clone();
         let tabs = TabBar::new("chat-panel-tabs")
             .underline()
             .small()
             .px_2()
             .selected_index(self.tab)
             .children(labels.iter().map(|label| Tab::new().label(*label)))
-            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+            .on_click(cx.listener(move |this, ix: &usize, _, cx| {
                 this.tab = *ix;
+                // Al abrir la de YouTube se leen los datos del directo si aún no están.
+                if tab_kinds.get(*ix) == Some(&PanelTab::YouTube) {
+                    this.youtube.update(cx, |y, cx| {
+                        if y.video.is_none() && !y.video_busy {
+                            y.load_video(cx);
+                        }
+                    });
+                }
                 cx.notify();
             }));
-        let body = if self.tab == 0 { self.chat_tab(cx) } else { self.info_tab(cx) };
+        let body = match kinds[self.tab] {
+            PanelTab::Chat => self.chat_tab(cx),
+            PanelTab::Twitch => self.info_tab(cx),
+            PanelTab::YouTube => self.youtube_tab(cx),
+        };
         v_flex()
             .w(px(PANEL_WIDTH))
             .flex_none()

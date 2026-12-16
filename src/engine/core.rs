@@ -1783,6 +1783,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
     let mut last_started = None;
     let mut live_activity = None;
     let mut previous_tick = None;
+    let mut last_stall_log: Option<Instant> = None;
     let mut frame_index = 0u64;
     let mut last_version = 0u64;
     let mut last_slots = Arc::<CaptureSlots>::default();
@@ -1880,6 +1881,14 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         };
         if skipped > 0 {
             inner.frames_lagged.fetch_add(skipped, Ordering::Relaxed);
+            // A run of 3+ missed ticks is a visible stall; at most one line a second.
+            if skipped >= 3 && last_stall_log.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                last_stall_log = Some(Instant::now());
+                log::warn!(
+                    "Compositor stalled: {skipped} frames skipped ({:.0} ms without a frame)",
+                    (skipped + 1) as f64 * 1000.0 / fps as f64
+                );
+            }
         }
         frame_index += skipped;
 
