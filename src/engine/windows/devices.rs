@@ -370,9 +370,12 @@ fn pump(
     while !cancelled.load(Ordering::Relaxed) {
         std::thread::sleep(AUDIO_POLL);
         samples.clear();
-        let at = stream.read(&mut samples).map_err(|e| e.to_string())?;
+        let _at = stream.read(&mut samples).map_err(|e| e.to_string())?;
         if !samples.is_empty() {
-            input.push_interleaved(&samples, wasapi::CHANNELS, at);
+            // Workaround en feat/windows: el timestamp de WASAPI dispara
+            // fades/descartes en InputBuffer::append y rompe el audio.
+            //input.push_interleaved(&samples, wasapi::CHANNELS, at); 
+            input.push_interleaved(&samples, wasapi::CHANNELS, None);
             seen();
         }
         if !stream.connected() {
